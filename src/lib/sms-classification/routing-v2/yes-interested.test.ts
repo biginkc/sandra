@@ -5,7 +5,7 @@ vi.mock("@/lib/events", () => ({ LEAD_EVENT_TYPES: { STATUS_CHANGED: "status_cha
 vi.mock("@/lib/errors/report", () => ({ reportError: h.reportError }));
 
 import { ALL_OFF, parseRoutingV2Flags, type RoutingV2Flags } from "./flags";
-import { isYesInterestedRoad, promoteYesToInterested, shouldPromoteYesToInterested } from "./yes-interested";
+import { isYesInterestedDecision, isYesInterestedRoad, promoteYesToInterested, shouldPromoteYesToInterested } from "./yes-interested";
 
 const PROPERTY = "11111111-1111-4111-8111-111111111111";
 const YES = ["book_appointment", "reaction+book_appointment", "driving_reply+book_appointment", "ALERT_call_me", "price_check", "ALERT_reason_to_sell"];
@@ -25,12 +25,30 @@ describe("yes_interested flag", () => {
     expect(parseRoutingV2Flags({ yes_interested: true }).yes_interested).toBe(true);
   });
   it("gates on questions_live, yes_interested, eligibility and road", () => {
-    expect(shouldPromoteYesToInterested(ON, PROPERTY, "price_check")).toBe(true);
-    expect(shouldPromoteYesToInterested({ ...ON, yes_interested: false }, PROPERTY, "price_check")).toBe(false);
-    expect(shouldPromoteYesToInterested({ ...ON, questions_live: false }, PROPERTY, "price_check")).toBe(false);
-    expect(shouldPromoteYesToInterested({ ...ON, canaryPropertyIds: new Set() }, PROPERTY, "price_check")).toBe(false);
-    expect(shouldPromoteYesToInterested(ON, PROPERTY, "who_reply_drip")).toBe(false);
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, "book_appointment", null)).toBe(true);
+    expect(shouldPromoteYesToInterested({ ...ON, yes_interested: false }, PROPERTY, "book_appointment", null)).toBe(false);
+    expect(shouldPromoteYesToInterested({ ...ON, questions_live: false }, PROPERTY, "book_appointment", null)).toBe(false);
+    expect(shouldPromoteYesToInterested({ ...ON, canaryPropertyIds: new Set() }, PROPERTY, "book_appointment", null)).toBe(false);
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, "who_reply_drip", null)).toBe(false);
   });
+  it("a named price promotes only when the stored price check said fair", () => {
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, "price_check", "fair")).toBe(true);
+    expect(shouldPromoteYesToInterested({ ...ON, yes_interested: false }, PROPERTY, "price_check", "fair")).toBe(false);
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, "price_check", "too_high")).toBe(false);
+  });
+});
+
+describe("isYesInterestedDecision", () => {
+  it("price_check + fair is a yes", () => expect(isYesInterestedDecision("price_check", "fair")).toBe(true));
+  it.each(["too_high", "no_single_amount", "no_value", "flag_off", "no_repairs", "other", "land_price", "commercial", "asked_offer_no_amount", "FAIR", "", null, undefined])(
+    "price_check + %s is not a yes", (outcome) => expect(isYesInterestedDecision("price_check", outcome as string | null | undefined)).toBe(false));
+  it.each(YES.filter((r) => r !== "price_check"))("%s is a yes whatever the price result", (road) => {
+    expect(isYesInterestedDecision(road, null)).toBe(true);
+    expect(isYesInterestedDecision(road, "too_high")).toBe(true);
+    expect(isYesInterestedDecision(road, "asked_offer_no_amount")).toBe(true);
+  });
+  it.each(["who_reply_drip", "ALERT_land_price", null, undefined])("%s is never a yes, even with fair", (road) =>
+    expect(isYesInterestedDecision(road as string | null | undefined, "fair")).toBe(false));
 });
 
 function fake(row: { status: string; is_dnc_locked: boolean } | null, opts: { moved?: boolean; updateError?: boolean } = {}) {

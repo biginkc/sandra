@@ -266,7 +266,8 @@ describe("routing v2 live dispatch hook", () => {
 
   describe("yes -> Interested (yes_interested flag)", () => {
     const YES_ROADS = ["book_appointment", "reaction+book_appointment", "driving_reply+book_appointment", "ALERT_call_me", "price_check", "ALERT_reason_to_sell"];
-    const yesEvidence = (road: string) => evidence({ road, steps: [{ kind: "drip", drip: "Book appointment" }] });
+    const yesEvidence = (road: string, priceOutcome: string | null = road === "price_check" ? "fair" : null) =>
+      evidence({ road, steps: [{ kind: "drip", drip: "Book appointment" }] }, { price_outcome: priceOutcome });
 
     it.each(YES_ROADS)("promotes on %s after the transition applied", async (road) => {
       h.flags = { ...ON, yes_interested: true };
@@ -274,6 +275,23 @@ describe("routing v2 live dispatch hook", () => {
       expect(await runRoutingV2LiveStep(fakeSupabase().client, args("yes"))).toEqual({ outcome: "auto_closed", reason: `routing_v2:${road}` });
       expect(h.promote).toHaveBeenCalledExactlyOnceWith(expect.anything(), { propertyId: PROPERTY, inboundMessageId: "in1" });
       expect(h.transition.mock.invocationCallOrder[0]).toBeLessThan(h.promote.mock.invocationCallOrder[0]);
+    });
+
+    it.each(["too_high", "no_single_amount", "no_value", "flag_off", "no_repairs", "other", null])("does not promote a named price when the stored price result is %s", async (outcome) => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue(yesEvidence("price_check", outcome));
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("178k"))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
+      expect(h.transition).toHaveBeenCalled();
+      expect(h.promote).not.toHaveBeenCalled();
+    });
+
+    it("does not promote a named price whose stored row has no price result column", async () => {
+      h.flags = { ...ON, yes_interested: true };
+      const row = yesEvidence("price_check") as Record<string, unknown>;
+      delete row.price_outcome;
+      h.evidence.mockResolvedValue(row);
+      await runRoutingV2LiveStep(fakeSupabase().client, args("178k"));
+      expect(h.promote).not.toHaveBeenCalled();
     });
 
     it("does not promote on a non-yes road", async () => {

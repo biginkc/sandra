@@ -9188,8 +9188,9 @@ async function applyRoutingV2LiveEvidence(
     },
   }, runCtx);
   if (applied.kind === "applied") {
-    if (shouldPromoteYesToInterested(flags, input.propertyId, evidence.road)) {
-      // A yes moves the lead to Interested (Norma calls it). Runs after the transition has
+    if (shouldPromoteYesToInterested(flags, input.propertyId, evidence.road, evidence.price_outcome)) {
+      // A yes moves the lead to Interested (Norma calls it); a named price only when the stored
+      // price check said fair. Runs after the transition has
       // committed; never throws, so the reply/drip path is never failed by it.
       const promoted = await promoteYesToInterested(supabase, { propertyId: input.propertyId, inboundMessageId });
       await trace(supabase, {
