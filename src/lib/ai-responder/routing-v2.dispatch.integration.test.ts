@@ -529,8 +529,10 @@ describe("routing v2 cutover through dispatchAiResponse (disposable local stack)
       expect((await pg.query("select status from properties where id = $1", [off.propertyId])).rows[0].status).toBe("prospect");
 
       const lead = await seedLead();
-      await seedOrg({ questions_live: true, replies: true, drips: true, yes_interested: true, canary_property_ids: [lead.propertyId] });
-      await seedV2Drips();
+      await pg.query(
+        "update public.ai_responder_configs set routing_v2_flags = routing_v2_flags || jsonb_build_object('yes_interested', true, 'canary_property_ids', jsonb_build_array($2::text, $3::text)) where org_id = $1",
+        [orgId, off.propertyId, lead.propertyId],
+      );
       jevProbabilities = { just_ok: 0.95 };
       const yes = await inbound(lead, "Okay");
       await pg.query("update messages set created_at = now() - interval '30 minutes' where id = $1", [yes.inboundMessageId]);
