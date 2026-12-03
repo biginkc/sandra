@@ -31,16 +31,17 @@ describe("yes_interested flag", () => {
     expect(shouldPromoteYesToInterested({ ...ON, canaryPropertyIds: new Set() }, PROPERTY, "book_appointment", null)).toBe(false);
     expect(shouldPromoteYesToInterested(ON, PROPERTY, "who_reply_drip", null)).toBe(false);
   });
-  it("a named price promotes only when the stored price check said fair", () => {
+  it("a named price promotes only on a fair price check or a yes to the repairs follow-up", () => {
     expect(shouldPromoteYesToInterested(ON, PROPERTY, "price_check", "fair")).toBe(true);
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, "price_check", "follow_up_yes")).toBe(true);
     expect(shouldPromoteYesToInterested({ ...ON, yes_interested: false }, PROPERTY, "price_check", "fair")).toBe(false);
     expect(shouldPromoteYesToInterested(ON, PROPERTY, "price_check", "too_high")).toBe(false);
   });
 });
 
 describe("isYesInterestedDecision", () => {
-  it("price_check + fair is a yes", () => expect(isYesInterestedDecision("price_check", "fair")).toBe(true));
-  it.each(["too_high", "no_single_amount", "no_value", "flag_off", "no_repairs", "other", "land_price", "commercial", "asked_offer_no_amount", "FAIR", "", null, undefined])(
+  it.each(["fair", "follow_up_yes"])("price_check + %s is a yes", (outcome) => expect(isYesInterestedDecision("price_check", outcome)).toBe(true));
+  it.each(["too_high", "no_single_amount", "no_value", "flag_off", "no_repairs", "other", "unavailable", "listed", "land_price", "commercial", "asked_offer_no_amount", "FAIR", "follow_up_yes ", "", null, undefined])(
     "price_check + %s is not a yes", (outcome) => expect(isYesInterestedDecision("price_check", outcome as string | null | undefined)).toBe(false));
   it.each(YES.filter((r) => r !== "price_check"))("%s is a yes whatever the price result", (road) => {
     expect(isYesInterestedDecision(road, null)).toBe(true);

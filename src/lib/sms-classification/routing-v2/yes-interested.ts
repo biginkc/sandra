@@ -24,21 +24,23 @@ export function isYesInterestedRoad(road: string | null | undefined): boolean {
 }
 
 /**
- * A named price is a yes only when the price check recorded `fair` (owner decision 2026-12-03:
- * "only a fair price moves a seller to Interested"). Too high, no single amount ("1 billion"),
- * no value, flag off, a repairs follow-up or a missing result never promote. Fail closed.
+ * A named price is a yes only when the stored price result is one of these (owner decisions
+ * 2026-12-03): `fair` ("only a fair price moves a seller to Interested"), or `follow_up_yes`
+ * (after our repairs reply to a too-high ask, the seller gave one of the REPAIRS_ALERT_IDS
+ * answers: needs repairs, flexible price, original portion). Too high, no single amount ("1 billion"), no value, flag off, any
+ * other repairs follow-up or a missing result never promote. Fail closed.
  */
-export const YES_INTERESTED_PRICE_OUTCOME = "fair";
+export const YES_INTERESTED_PRICE_OUTCOMES: ReadonlySet<string> = new Set(["fair", "follow_up_yes"]);
 
 export function isYesInterestedDecision(road: string | null | undefined, priceOutcome: string | null | undefined): boolean {
   if (!isYesInterestedRoad(road)) return false;
-  if (road === "price_check") return priceOutcome === YES_INTERESTED_PRICE_OUTCOME;
+  if (road === "price_check") return typeof priceOutcome === "string" && YES_INTERESTED_PRICE_OUTCOMES.has(priceOutcome);
   return true;
 }
 
 /**
  * Acts only when questions_live AND yes_interested are on AND the property is v2-eligible AND
- * the stored decision is a yes (a price_check road also needs the stored price result `fair`).
+ * the stored decision is a yes (a price_check road also needs a promoting stored price result).
  */
 export function shouldPromoteYesToInterested(
   flags: RoutingV2Flags,

@@ -277,7 +277,14 @@ describe("routing v2 live dispatch hook", () => {
       expect(h.transition.mock.invocationCallOrder[0]).toBeLessThan(h.promote.mock.invocationCallOrder[0]);
     });
 
-    it.each(["too_high", "no_single_amount", "no_value", "flag_off", "no_repairs", "other", null])("does not promote a named price when the stored price result is %s", async (outcome) => {
+    it("promotes a named price when the seller said yes to the repairs follow-up", async () => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue(yesEvidence("price_check", "follow_up_yes"));
+      await runRoutingV2LiveStep(fakeSupabase().client, args("it needs a roof"));
+      expect(h.promote).toHaveBeenCalledExactlyOnceWith(expect.anything(), { propertyId: PROPERTY, inboundMessageId: "in1" });
+    });
+
+    it.each(["too_high", "no_single_amount", "no_value", "flag_off", "no_repairs", "other", "unavailable", null])("does not promote a named price when the stored price result is %s", async (outcome) => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(yesEvidence("price_check", outcome));
       expect(await runRoutingV2LiveStep(fakeSupabase().client, args("178k"))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
