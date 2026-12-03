@@ -116,6 +116,8 @@ export type StoredLiveEvidence = {
   } | null;
   opportunity_alert: boolean | null;
   action: V2Action | null;
+  /** The price check's recorded result (`fair`, `too_high`, ...); null when no price check ran. */
+  price_outcome?: string | null;
   expected_revision: number;
   failure_reason: string | null;
 };
@@ -128,7 +130,7 @@ type Loose = {
 };
 
 const EVIDENCE_COLUMNS =
-  "status, org_id, property_id, road, jev_road, provenance, haiku_eligibility, haiku, opportunity_alert, action, expected_revision, failure_reason";
+  "status, org_id, property_id, road, jev_road, provenance, haiku_eligibility, haiku, opportunity_alert, action, price_outcome, expected_revision, failure_reason";
 
 /** The durable decision for this inbound, or null when unreadable / missing. */
 export async function readLiveV2Evidence(db: SupabaseClient<Database>, inboundMessageId: string): Promise<StoredLiveEvidence | null> {

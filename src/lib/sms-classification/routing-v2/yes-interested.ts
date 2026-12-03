@@ -23,13 +23,30 @@ export function isYesInterestedRoad(road: string | null | undefined): boolean {
   return typeof road === "string" && YES_INTERESTED_ROADS.has(road);
 }
 
-/** Acts only when questions_live AND yes_interested are on AND the property is v2-eligible AND the road is a yes. */
+/**
+ * A named price is a yes only when the price check recorded `fair` (owner decision 2026-12-03:
+ * "only a fair price moves a seller to Interested"). Too high, no single amount ("1 billion"),
+ * no value, flag off, a repairs follow-up or a missing result never promote. Fail closed.
+ */
+export const YES_INTERESTED_PRICE_OUTCOME = "fair";
+
+export function isYesInterestedDecision(road: string | null | undefined, priceOutcome: string | null | undefined): boolean {
+  if (!isYesInterestedRoad(road)) return false;
+  if (road === "price_check") return priceOutcome === YES_INTERESTED_PRICE_OUTCOME;
+  return true;
+}
+
+/**
+ * Acts only when questions_live AND yes_interested are on AND the property is v2-eligible AND
+ * the stored decision is a yes (a price_check road also needs the stored price result `fair`).
+ */
 export function shouldPromoteYesToInterested(
   flags: RoutingV2Flags,
   propertyId: string,
   road: string | null | undefined,
+  priceOutcome: string | null | undefined,
 ): boolean {
-  return v2SliceAllowed(flags, "yes_interested", propertyId) && isYesInterestedRoad(road);
+  return v2SliceAllowed(flags, "yes_interested", propertyId) && isYesInterestedDecision(road, priceOutcome);
 }
 
 /** Only these statuses move forward to Interested; a lead is never moved backwards. */
