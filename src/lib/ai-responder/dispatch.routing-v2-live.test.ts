@@ -20,6 +20,7 @@ const h = vi.hoisted(() => ({
   stop: vi.fn(),
   phone: vi.fn(),
   legacy: vi.fn(),
+  promote: vi.fn(),
 }));
 vi.mock("@/lib/sms-classification/dispatch-bridge", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/sms-classification/dispatch-bridge")>()),
@@ -40,6 +41,10 @@ vi.mock("@/lib/sms-classification/routing-v2/live-decisions", () => ({ recordLiv
 vi.mock("@/lib/sms-classification/routing-v2/live-dispatch", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/sms-classification/routing-v2/live-dispatch")>()),
   readLiveV2Evidence: h.evidence,
+}));
+vi.mock("@/lib/sms-classification/routing-v2/yes-interested", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/sms-classification/routing-v2/yes-interested")>()),
+  promoteYesToInterested: h.promote,
 }));
 vi.mock("@/lib/sms-classification/routing-v2/live-transition", () => ({ applyStoredV2Transition: h.transition }));
 vi.mock("@/lib/sms-classification/context", () => ({ buildTwoWayThreadState: vi.fn(async () => []) }));
@@ -93,7 +98,8 @@ beforeEach(() => {
   h.flagsUnreadable = false;
   h.v2Enrollments = [];
   h.v2Decisions = [];
-  for (const f of [h.classify, h.record, h.evidence, h.transition, h.stop, h.phone, h.legacy]) f.mockReset();
+  for (const f of [h.classify, h.record, h.evidence, h.transition, h.stop, h.phone, h.legacy, h.promote]) f.mockReset();
+  h.promote.mockResolvedValue({ kind: "moved", from: "prospect" });
   h.legacy.mockResolvedValue({ kind: "jev_no_action", askedHowNumberObtained: undefined });
   h.stop.mockResolvedValue({ kind: "human_review", reason: "flag_off" });
   h.phone.mockResolvedValue({ outcome: "flag_off" });
@@ -255,6 +261,55 @@ describe("routing v2 live dispatch hook", () => {
       await runRoutingV2LiveStep(fakeSupabase().client, args("how did you get my number"));
       expect(h.classify).toHaveBeenCalledWith(expect.objectContaining({ numberSourceQuestion: true }), expect.anything());
       expect(h.legacy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("yes -> Interested (yes_interested flag)", () => {
+    const YES_ROADS = ["book_appointment", "reaction+book_appointment", "driving_reply+book_appointment", "ALERT_call_me", "price_check", "ALERT_reason_to_sell"];
+    const yesEvidence = (road: string) => evidence({ road, steps: [{ kind: "drip", drip: "Book appointment" }] });
+
+    it.each(YES_ROADS)("promotes on %s after the transition applied", async (road) => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue(yesEvidence(road));
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("yes"))).toEqual({ outcome: "auto_closed", reason: `routing_v2:${road}` });
+      expect(h.promote).toHaveBeenCalledExactlyOnceWith(expect.anything(), { propertyId: PROPERTY, inboundMessageId: "in1" });
+      expect(h.transition.mock.invocationCallOrder[0]).toBeLessThan(h.promote.mock.invocationCallOrder[0]);
+    });
+
+    it("does not promote on a non-yes road", async () => {
+      h.flags = { ...ON, yes_interested: true };
+      await runRoutingV2LiveStep(fakeSupabase().client, args());
+      expect(h.promote).not.toHaveBeenCalled();
+    });
+
+    it("does not promote when the flag is off", async () => {
+      h.evidence.mockResolvedValue(yesEvidence("book_appointment"));
+      await runRoutingV2LiveStep(fakeSupabase().client, args("yes"));
+      expect(h.promote).not.toHaveBeenCalled();
+    });
+
+    it("does not promote when questions_live is off", async () => {
+      h.flags = { ...ON, questions_live: false, yes_interested: true };
+      h.evidence.mockResolvedValue(yesEvidence("book_appointment"));
+      await runRoutingV2LiveStep(fakeSupabase().client, args("yes"));
+      expect(h.promote).not.toHaveBeenCalled();
+    });
+
+    it.each(["superseded", "held", "context_changed", "flag_off", "no_sequence"])("does not promote when the transition is %s", async (reason) => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue(yesEvidence("book_appointment"));
+      h.transition.mockResolvedValue({ kind: "skipped", reason });
+      await runRoutingV2LiveStep(fakeSupabase().client, args("yes"));
+      expect(h.promote).not.toHaveBeenCalled();
+    });
+
+    it("a replay that applies again retries the promote; a failed promote never fails the reply path", async () => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue(yesEvidence("price_check"));
+      h.promote.mockResolvedValueOnce({ kind: "error" }).mockResolvedValueOnce({ kind: "skipped", reason: "not_promotable" });
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("150k"))).toMatchObject({ outcome: "auto_closed" });
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("150k"))).toMatchObject({ outcome: "auto_closed" });
+      expect(h.promote).toHaveBeenCalledTimes(2);
     });
   });
 });

@@ -156,6 +156,7 @@ import {
   type StoredLiveEvidence,
 } from "@/lib/sms-classification/routing-v2/live-dispatch";
 import { applyStoredV2Transition } from "@/lib/sms-classification/routing-v2/live-transition";
+import { promoteYesToInterested, shouldPromoteYesToInterested } from "@/lib/sms-classification/routing-v2/yes-interested";
 import { deliverV2Outbox, type V2OutboxIntent, type V2OutboxResult } from "@/lib/sms-classification/routing-v2/outbox";
 import { resolveV2Reply } from "@/lib/sms-classification/routing-v2/reply-template";
 import type { V2AnyReplyKey } from "@/lib/sms-classification/routing-v2/reply-texts";
@@ -9187,6 +9188,17 @@ async function applyRoutingV2LiveEvidence(
     },
   }, runCtx);
   if (applied.kind === "applied") {
+    if (shouldPromoteYesToInterested(flags, input.propertyId, evidence.road)) {
+      // A yes moves the lead to Interested (Norma calls it). Runs after the transition has
+      // committed; never throws, so the reply/drip path is never failed by it.
+      const promoted = await promoteYesToInterested(supabase, { propertyId: input.propertyId, inboundMessageId });
+      await trace(supabase, {
+        kind: "action",
+        name: "routing_v2_yes_interested",
+        result: promoted.kind === "moved" ? "applied" : "skipped",
+        detail: { engine: "routing_v2", road: evidence.road, ...promoted },
+      }, runCtx);
+    }
     await completeClaim(supabase, input.propertyId, { claimId: claim.claimId, outcome: "auto_closed" });
     // Deliver this property's queued reply now; the cron consumer is the backstop.
     runAfterResponse(async () => {

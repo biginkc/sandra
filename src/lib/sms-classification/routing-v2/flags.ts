@@ -18,6 +18,7 @@ export const V2_SLICES = [
   "alert_on_time_only",
   "wrong_number_all",
   "model_stop_suppression",
+  "yes_interested",
 ] as const;
 export type V2Slice = (typeof V2_SLICES)[number];
 
@@ -40,6 +41,7 @@ export const ALL_OFF: RoutingV2Flags = Object.freeze({
   alert_on_time_only: false,
   wrong_number_all: false,
   model_stop_suppression: false,
+  yes_interested: false,
   canaryPropertyIds: new Set<string>(),
   canaryValid: true,
   canaryPercent: 0,
@@ -74,6 +76,7 @@ export function parseRoutingV2Flags(raw: unknown): RoutingV2Flags {
     alert_on_time_only: on("alert_on_time_only"),
     wrong_number_all: on("wrong_number_all"),
     model_stop_suppression: on("model_stop_suppression"),
+    yes_interested: on("yes_interested"),
     canaryPropertyIds: ids,
     canaryValid: canaryValid && pctValid,
     canaryPercent,
