@@ -277,11 +277,33 @@ describe("routing v2 live dispatch hook", () => {
       expect(h.transition.mock.invocationCallOrder[0]).toBeLessThan(h.promote.mock.invocationCallOrder[0]);
     });
 
-    it("promotes a named price when the seller said yes to the repairs follow-up", async () => {
+    it.each([null, "price_check", "ALERT_reason_to_sell", "book_appointment"])("promotes a yes to the repairs follow-up when the seller's own road was %s", async (jevRoad) => {
       h.flags = { ...ON, yes_interested: true };
-      h.evidence.mockResolvedValue(yesEvidence("price_check", "follow_up_yes"));
+      h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: jevRoad });
       await runRoutingV2LiveStep(fakeSupabase().client, args("it needs a roof"));
       expect(h.promote).toHaveBeenCalledExactlyOnceWith(expect.anything(), { propertyId: PROPERTY, inboundMessageId: "in1" });
+    });
+
+    it.each(["not_interested_drip", "maybe_later_drip", "listed_drip"])("does not promote a repairs follow-up yes that overrode the seller's own %s", async (jevRoad) => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: jevRoad });
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("No thanks, not interested. It needs a new roof anyway."))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
+      expect(h.transition).toHaveBeenCalled();
+      expect(h.promote).not.toHaveBeenCalled();
+    });
+
+    it("does not promote a repairs follow-up yes when the second opinion's final road was a no", async () => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: null, haiku: { final_road: "not_interested_drip", final_by: "haiku", hold: false, alert: null, failure_reason: null } });
+      await runRoutingV2LiveStep(fakeSupabase().client, args("no thanks, needs a roof"));
+      expect(h.promote).not.toHaveBeenCalled();
+    });
+
+    it("promotes a repairs follow-up yes when Jev had no road and the second opinion was unsure", async () => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: null, haiku: { final_road: "ALERT_haiku_unsure", final_by: "haiku_unsure", hold: false, alert: null, failure_reason: null } });
+      await runRoutingV2LiveStep(fakeSupabase().client, args("needs a roof"));
+      expect(h.promote).toHaveBeenCalledOnce();
     });
 
     it.each(["too_high", "no_single_amount", "no_value", "flag_off", "no_repairs", "other", "unavailable", null])("does not promote a named price when the stored price result is %s", async (outcome) => {

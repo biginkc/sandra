@@ -3,9 +3,12 @@ import type { JevAskResult } from "../providers/jev-gateway";
 import { OPT_OUT_PHRASES } from "@/lib/sequences/opt-out";
 import { classifyV2, JevAttemptsError, type V2ClassificationDeps } from "./classify";
 import { ALL_OFF, type RoutingV2Flags } from "./flags";
+import { liveDecisionRow } from "./live-decisions";
+import type { StoredLiveEvidence } from "./live-dispatch";
 import { isAfterNotInterestedReply, isAfterRepairsReply } from "./price-check";
 import { PROPERTY_TYPE_OPTIONS, REPAIRS_FOLLOW_UP_IDS, V2_QUESTION_IDS } from "./questions";
 import { v2ReplyText } from "./reply-texts";
+import { shouldPromoteYesToInterested } from "./yes-interested";
 import { NUMBER_SOURCE_QUESTION, NUMBER_SOURCE_QUESTION_ID } from "../questions";
 
 const propertyId = "11111111-1111-4111-8111-111111111111";
@@ -231,5 +234,37 @@ describe("F5: a bare ok right after the approved not-interested reply", () => {
     if (r.kind !== "decided") throw new Error("expected decided");
     expect(r.action.road).toBe("book_appointment");
     expect(r.action.steps).toContainEqual({ kind: "reply", key: "number_source" });
+  });
+});
+
+describe("yes -> Interested from the stored row of a real classification (end to end)", () => {
+  const live: RoutingV2Flags = { ...flags, yes_interested: true };
+  const afterRepairs = [{ direction: "outbound" as const, body: v2ReplyText("price_too_high") }];
+  async function storedRow(overrides: Record<string, number>, over: Partial<Parameters<typeof classifyV2>[0]> = {}, value = 200000) {
+    const { input, deps } = fixture(overrides);
+    deps.lookupValue = vi.fn(async () => ({ kind: "value" as const, value, source: "cache" as const }));
+    const result = await classifyV2({ ...input, ...over }, deps);
+    if (result.kind === "off") throw new Error("classification off");
+    return liveDecisionRow({ orgId: "o", propertyId, conversationId: null, inboundMessageId: "in1", expectedRevision: 1 }, result) as unknown as StoredLiveEvidence;
+  }
+  it("a repairs yes on its own promotes", async () => {
+    const row = await storedRow({ needs_repairs: 0.9 }, { reply: "It needs a new roof", thread: afterRepairs });
+    expect(row).toMatchObject({ road: "price_check", price_outcome: "follow_up_yes", jev_road: null });
+    expect(shouldPromoteYesToInterested(live, propertyId, row)).toBe(true);
+  });
+  it("a not-interested reply that mentions repairs is stored as price_check + follow_up_yes but never promotes", async () => {
+    const row = await storedRow({ not_interested: 0.9, needs_repairs: 0.9 }, { reply: "No thanks, not interested. It needs a new roof anyway.", thread: afterRepairs });
+    expect(row).toMatchObject({ road: "price_check", price_outcome: "follow_up_yes" });
+    expect(row.jev_road).not.toBeNull();
+    expect(shouldPromoteYesToInterested(live, propertyId, row)).toBe(false);
+  });
+  it("a too-high ask does not promote; a fair ask does", async () => {
+    const named = { talked_price: 0.95, named_price: 0.95 };
+    const high = await storedRow(named, { reply: "178k" }, 200000);
+    expect(high).toMatchObject({ road: "price_check", price_outcome: "too_high" });
+    expect(shouldPromoteYesToInterested(live, propertyId, high)).toBe(false);
+    const fair = await storedRow(named, { reply: "100k" }, 200000);
+    expect(fair).toMatchObject({ road: "price_check", price_outcome: "fair" });
+    expect(shouldPromoteYesToInterested(live, propertyId, fair)).toBe(true);
   });
 });
