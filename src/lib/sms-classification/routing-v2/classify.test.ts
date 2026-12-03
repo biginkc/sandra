@@ -258,6 +258,16 @@ describe("yes -> Interested from the stored row of a real classification (end to
     expect(row.jev_road).not.toBeNull();
     expect(shouldPromoteYesToInterested(live, propertyId, row)).toBe(false);
   });
+  it("a refusal that repeats the price (price signals outrank not_interested) keeps a price_check main road but never promotes", async () => {
+    const signals = { named_price: 0.95, talked_price: 0.95, needs_repairs: 0.95 };
+    const reply = "No thanks, not interested. I said 178k; it needs a roof anyway.";
+    const declined = await storedRow({ ...signals, not_interested: 0.95 }, { reply, thread: afterRepairs });
+    expect(declined).toMatchObject({ road: "price_check", price_outcome: "follow_up_yes", jev_road: "price_check" });
+    expect(shouldPromoteYesToInterested(live, propertyId, declined)).toBe(false);
+    const open = await storedRow(signals, { reply: "I said 178k but it needs a roof", thread: afterRepairs });
+    expect(open).toMatchObject({ road: "price_check", price_outcome: "follow_up_yes", jev_road: "price_check" });
+    expect(shouldPromoteYesToInterested(live, propertyId, open)).toBe(true);
+  });
   it("a too-high ask does not promote; a fair ask does", async () => {
     const named = { talked_price: 0.95, named_price: 0.95 };
     const high = await storedRow(named, { reply: "178k" }, 200000);

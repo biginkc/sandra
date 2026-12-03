@@ -6,7 +6,7 @@ vi.mock("@/lib/errors/report", () => ({ reportError: h.reportError }));
 
 import { ALL_OFF, parseRoutingV2Flags, type RoutingV2Flags } from "./flags";
 import type { StoredLiveEvidence } from "./live-dispatch";
-import { isYesInterestedDecision, isYesInterestedRoad, promoteYesToInterested, shouldPromoteYesToInterested, storedMainRoad } from "./yes-interested";
+import { isYesInterestedDecision, isYesInterestedRoad, promoteYesToInterested, shouldPromoteYesToInterested, storedMainRoad, storedSaidNotInterested } from "./yes-interested";
 
 const PROPERTY = "11111111-1111-4111-8111-111111111111";
 const YES = ["book_appointment", "reaction+book_appointment", "driving_reply+book_appointment", "ALERT_call_me", "price_check", "ALERT_reason_to_sell"];
@@ -15,8 +15,8 @@ const ON: RoutingV2Flags = { ...ALL_OFF, questions_live: true, yes_interested: t
 type Haiku = NonNullable<StoredLiveEvidence["haiku"]>;
 const haiku = (finalRoad: string | null): Haiku =>
   ({ final_road: finalRoad, final_by: "haiku", hold: false, alert: null, failure_reason: null }) as Haiku;
-const ev = (road: string, priceOutcome: string | null = null, jevRoad: string | null = road, h: Haiku | null = null) =>
-  ({ road, price_outcome: priceOutcome, jev_road: jevRoad, haiku: h });
+const ev = (road: string, priceOutcome: string | null = null, jevRoad: string | null = road, h: Haiku | null = null, notInterested: number | null = 0.02) =>
+  ({ road, price_outcome: priceOutcome, jev_road: jevRoad, haiku: h, probabilities: notInterested === null ? null : { not_interested: notInterested } });
 
 describe("isYesInterestedRoad", () => {
   it.each(YES)("%s is a yes", (road) => expect(isYesInterestedRoad(road)).toBe(true));
@@ -57,6 +57,31 @@ describe("yes_interested flag", () => {
   });
 });
 
+describe("a decline in the same reply (price signals outrank not_interested)", () => {
+  it("\"not interested, I said 178k, it needs a roof anyway\" (main road price_check) never promotes on follow_up_yes", () => {
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, ev("price_check", "follow_up_yes", "price_check", null, 0.95))).toBe(false);
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, ev("price_check", "follow_up_yes", "ALERT_reason_to_sell", null, 0.6))).toBe(false);
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, ev("price_check", "follow_up_yes", null, null, 0.95))).toBe(false);
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, ev("price_check", "follow_up_yes", "price_check", null, 0.59))).toBe(true);
+  });
+  it("fails closed when the recorded probabilities are missing or invalid", () => {
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, ev("price_check", "follow_up_yes", null, null, null))).toBe(false);
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, { road: "price_check", price_outcome: "follow_up_yes", jev_road: null, haiku: null })).toBe(false);
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, { road: "price_check", price_outcome: "follow_up_yes", jev_road: null, haiku: null, probabilities: { not_interested: Number.NaN } })).toBe(false);
+  });
+  it("fair and the non-price yes roads do not read it", () => {
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, ev("price_check", "fair", "price_check", null, null))).toBe(true);
+    expect(shouldPromoteYesToInterested(ON, PROPERTY, ev("book_appointment", null, "book_appointment", null, null))).toBe(true);
+  });
+  it("storedSaidNotInterested: true at the cutoff, false under it, undefined when unknown", () => {
+    expect(storedSaidNotInterested({ probabilities: { not_interested: 0.6 } })).toBe(true);
+    expect(storedSaidNotInterested({ probabilities: { not_interested: 0.59 } })).toBe(false);
+    for (const probabilities of [undefined, null, {}, { not_interested: "0.1" }, { not_interested: -0.1 }, { not_interested: 1.5 }, { not_interested: Number.NaN }]) {
+      expect(storedSaidNotInterested({ probabilities } as never)).toBeUndefined();
+    }
+  });
+});
+
 describe("storedMainRoad", () => {
   it("is Jev's road when the second opinion did not run (null = no main road)", () => {
     expect(storedMainRoad({ jev_road: "maybe_later_drip", haiku: null })).toBe("maybe_later_drip");
@@ -80,22 +105,28 @@ describe("storedMainRoad", () => {
 
 describe("isYesInterestedDecision", () => {
   it("price_check + fair is a yes whatever the main road", () => {
-    for (const main of [null, undefined, "price_check", "not_interested_drip"]) expect(isYesInterestedDecision("price_check", "fair", main)).toBe(true);
+    for (const main of [null, undefined, "price_check", "not_interested_drip"]) expect(isYesInterestedDecision("price_check", "fair", main, false)).toBe(true);
   });
   it.each([null, ...YES])("price_check + follow_up_yes is a yes when the seller's own road was %s", (main) =>
-    expect(isYesInterestedDecision("price_check", "follow_up_yes", main)).toBe(true));
+    expect(isYesInterestedDecision("price_check", "follow_up_yes", main, false)).toBe(true));
   it.each(["not_interested_drip", "maybe_later_drip", "listed_drip", "ALERT_said_theyll_call", "who_reply_drip", "confirmed_owner_drip", "stop", "wrong_number_close", "", undefined])(
     "price_check + follow_up_yes is not a yes when the seller's own road was %s", (main) =>
-      expect(isYesInterestedDecision("price_check", "follow_up_yes", main as string | undefined)).toBe(false));
+      expect(isYesInterestedDecision("price_check", "follow_up_yes", main as string | undefined, false)).toBe(false));
+  it.each([true, undefined])("price_check + follow_up_yes is not a yes when the same reply declined (%s)", (said) => {
+    expect(isYesInterestedDecision("price_check", "follow_up_yes", null, said)).toBe(false);
+    expect(isYesInterestedDecision("price_check", "follow_up_yes", "price_check", said)).toBe(false);
+    expect(isYesInterestedDecision("price_check", "fair", "price_check", said)).toBe(true);
+    expect(isYesInterestedDecision("book_appointment", null, null, said)).toBe(true);
+  });
   it.each(["too_high", "no_single_amount", "no_value", "flag_off", "no_repairs", "other", "unavailable", "listed", "land_price", "commercial", "asked_offer_no_amount", "FAIR", "follow_up_yes ", "", null, undefined])(
-    "price_check + %s is not a yes", (outcome) => expect(isYesInterestedDecision("price_check", outcome as string | null | undefined, null)).toBe(false));
+    "price_check + %s is not a yes", (outcome) => expect(isYesInterestedDecision("price_check", outcome as string | null | undefined, null, false)).toBe(false));
   it.each(YES.filter((r) => r !== "price_check"))("%s is a yes whatever the price result or main road", (road) => {
-    expect(isYesInterestedDecision(road, null, undefined)).toBe(true);
-    expect(isYesInterestedDecision(road, "too_high", "not_interested_drip")).toBe(true);
-    expect(isYesInterestedDecision(road, "asked_offer_no_amount", null)).toBe(true);
+    expect(isYesInterestedDecision(road, null, undefined, false)).toBe(true);
+    expect(isYesInterestedDecision(road, "too_high", "not_interested_drip", false)).toBe(true);
+    expect(isYesInterestedDecision(road, "asked_offer_no_amount", null, false)).toBe(true);
   });
   it.each(["who_reply_drip", "ALERT_land_price", null, undefined])("%s is never a yes, even with fair", (road) =>
-    expect(isYesInterestedDecision(road as string | null | undefined, "fair", null)).toBe(false));
+    expect(isYesInterestedDecision(road as string | null | undefined, "fair", null, false)).toBe(false));
 });
 
 function fake(row: { status: string; is_dnc_locked: boolean } | null, opts: { moved?: boolean; updateError?: boolean } = {}) {

@@ -6,6 +6,7 @@ import type { Database } from "@/lib/supabase/types";
 
 import { v2SliceAllowed, type RoutingV2Flags } from "./flags";
 import type { StoredLiveEvidence } from "./live-dispatch";
+import { DEFAULT_CUTOFF } from "./order";
 
 /**
  * A "yes" text moves the seller to Interested so Norma calls them (owner decision 2026-12-03).
@@ -51,20 +52,37 @@ export function storedMainRoad(e: Pick<StoredLiveEvidence, "jev_road" | "haiku">
 }
 
 /**
- * `mainRoad` matters only for `follow_up_yes`: the repairs follow-up overrides almost every
- * main road (a "not interested, it needs a roof anyway" reply is stored as price_check +
- * follow_up_yes), so that result promotes only when the seller's own road was none (`null`),
- * or itself a yes road. A no-type road or an unknown road never does.
+ * Did the seller decline in this same reply? Price and reason-to-sell signals outrank
+ * `not_interested` in the order table, so "not interested, I said 178k, it needs a roof anyway"
+ * keeps a price_check main road. Read the recorded not_interested probability directly:
+ * `false` only when it is a valid number under the cutoff; missing / invalid = `undefined`
+ * (unknown, fail closed).
+ */
+export function storedSaidNotInterested(e: Pick<StoredLiveEvidence, "probabilities">): boolean | undefined {
+  const p = e.probabilities?.not_interested;
+  if (typeof p !== "number" || !Number.isFinite(p) || p < 0 || p > 1) return undefined;
+  return p >= DEFAULT_CUTOFF;
+}
+
+/**
+ * `mainRoad` and `saidNotInterested` matter only for `follow_up_yes`: the repairs follow-up
+ * overrides almost every main road (a "not interested, it needs a roof anyway" reply is stored
+ * as price_check + follow_up_yes), so that result promotes only when the seller's own road was
+ * none (`null`) or itself a yes road, AND the same reply was not a not-interested at the cutoff.
+ * A no-type road, an unknown road, a decline or an unknown decline never promotes.
  */
 export function isYesInterestedDecision(
   road: string | null | undefined,
   priceOutcome: string | null | undefined,
   mainRoad: string | null | undefined,
+  saidNotInterested: boolean | undefined,
 ): boolean {
   if (!isYesInterestedRoad(road)) return false;
   if (road !== "price_check") return true;
   if (typeof priceOutcome !== "string" || !YES_INTERESTED_PRICE_OUTCOMES.has(priceOutcome)) return false;
-  if (priceOutcome === "follow_up_yes") return mainRoad === null || isYesInterestedRoad(mainRoad);
+  if (priceOutcome === "follow_up_yes") {
+    return saidNotInterested === false && (mainRoad === null || isYesInterestedRoad(mainRoad));
+  }
   return true;
 }
 
@@ -75,10 +93,10 @@ export function isYesInterestedDecision(
 export function shouldPromoteYesToInterested(
   flags: RoutingV2Flags,
   propertyId: string,
-  evidence: Pick<StoredLiveEvidence, "road" | "price_outcome" | "jev_road" | "haiku">,
+  evidence: Pick<StoredLiveEvidence, "road" | "price_outcome" | "jev_road" | "haiku" | "probabilities">,
 ): boolean {
   return v2SliceAllowed(flags, "yes_interested", propertyId)
-    && isYesInterestedDecision(evidence.road, evidence.price_outcome, storedMainRoad(evidence));
+    && isYesInterestedDecision(evidence.road, evidence.price_outcome, storedMainRoad(evidence), storedSaidNotInterested(evidence));
 }
 
 /** Only these statuses move forward to Interested; a lead is never moved backwards. */

@@ -267,7 +267,7 @@ describe("routing v2 live dispatch hook", () => {
   describe("yes -> Interested (yes_interested flag)", () => {
     const YES_ROADS = ["book_appointment", "reaction+book_appointment", "driving_reply+book_appointment", "ALERT_call_me", "price_check", "ALERT_reason_to_sell"];
     const yesEvidence = (road: string, priceOutcome: string | null = road === "price_check" ? "fair" : null) =>
-      evidence({ road, steps: [{ kind: "drip", drip: "Book appointment" }] }, { price_outcome: priceOutcome });
+      evidence({ road, steps: [{ kind: "drip", drip: "Book appointment" }] }, { price_outcome: priceOutcome, probabilities: { not_interested: 0.02 } });
 
     it.each(YES_ROADS)("promotes on %s after the transition applied", async (road) => {
       h.flags = { ...ON, yes_interested: true };
@@ -289,6 +289,13 @@ describe("routing v2 live dispatch hook", () => {
       h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: jevRoad });
       expect(await runRoutingV2LiveStep(fakeSupabase().client, args("No thanks, not interested. It needs a new roof anyway."))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
       expect(h.transition).toHaveBeenCalled();
+      expect(h.promote).not.toHaveBeenCalled();
+    });
+
+    it.each([{ not_interested: 0.95 }, {}, null])("does not promote a repairs follow-up yes on a price_check main road when the same reply declined or the score is unknown (%j)", async (probabilities) => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: "price_check", probabilities });
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("No thanks, not interested. I said 178k; it needs a roof anyway."))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
       expect(h.promote).not.toHaveBeenCalled();
     });
 
