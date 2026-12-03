@@ -523,6 +523,28 @@ describe("routing v2 cutover through dispatchAiResponse (disposable local stack)
       expect(await enrollments(lead.propertyId)).toEqual([{ k: "book_appointment", status: "active", r: null }]);
     }
 
+    it("yes_interested: a yes moves the prospect to Interested with exactly one status_changed event (idempotent on redelivery); flag off leaves it", async () => {
+      const off = await setup();
+      await routeYes(off);
+      expect((await pg.query("select status from properties where id = $1", [off.propertyId])).rows[0].status).toBe("prospect");
+
+      const lead = await seedLead();
+      await seedOrg({ questions_live: true, replies: true, drips: true, yes_interested: true, canary_property_ids: [lead.propertyId] });
+      await seedV2Drips();
+      jevProbabilities = { just_ok: 0.95 };
+      const yes = await inbound(lead, "Okay");
+      await pg.query("update messages set created_at = now() - interval '30 minutes' where id = $1", [yes.inboundMessageId]);
+      await dispatchAiResponse(supabase, yes, { anthropic: NO_ANTHROPIC });
+      await settle();
+      await dispatchAiResponse(supabase, yes, { anthropic: NO_ANTHROPIC });
+      await settle();
+      expect((await pg.query("select status from properties where id = $1", [lead.propertyId])).rows[0].status).toBe("interested");
+      const { rows: events } = await pg.query(
+        "select payload, source_id from lead_events where property_id = $1 and event_type = 'status_changed' and source_type = 'routing_v2_yes_interested'", [lead.propertyId]);
+      expect(events).toEqual([{ payload: { from: "prospect", to: "interested" }, source_id: yes.inboundMessageId }]);
+      expect(await enrollments(lead.propertyId)).toEqual([{ k: "book_appointment", status: "active", r: null }]);
+    });
+
     it("a reply onto an ACTIVE v2 drip retires it (rerouted) and starts the new road", async () => {
       const lead = await setup();
       await routeYes(lead);
