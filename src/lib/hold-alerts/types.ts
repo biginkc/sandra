@@ -65,7 +65,7 @@ export type HotPromotion = {
   outboxId?: string;
   /** routing_v2_alert: the approved v2 alert label (V2_ALERT_LABELS). */
   label?: string;
-  /** ambiguous_thread: app-relative link (`/messages?thread=<conversation>` or `/messages?filter=unknown`). */
+  /** ambiguous_thread: app-relative link. `/leads/<property last texted>`; only when none is known, `/messages?thread=<conversation>` or `/messages?filter=unknown`. */
   linkPath?: string;
   /** ambiguous_thread: re-surfaced from an unfinished delivery row; exempt from the since/lookback filters. */
   drained?: boolean;

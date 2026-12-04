@@ -82,7 +82,7 @@ export function leadReplyHeadline(p: HotPromotion): string {
   return p.address ? `New text on your lead: ${p.name}, ${p.address}` : `New text on your lead: ${p.name}`;
 }
 
-/** ambiguous_thread link: the reply's own conversation, or the unknown-sender list. */
+/** ambiguous_thread link: the lead page of the property last texted; else the reply's conversation or the unknown-sender list. */
 export function ambiguousThreadLink(baseUrl: string, p: HotPromotion): string {
   return `${baseUrl.replace(/\/+$/, "")}${p.linkPath ?? "/messages?filter=unknown"}`;
 }
@@ -93,7 +93,8 @@ function promotionLink(baseUrl: string, p: HotPromotion): string {
 }
 
 export function hotPromotionSlackText(p: HotPromotion, baseUrl: string): string {
-  const link = buildLeadDeepLink(p.propertyId, { baseUrl });
+  // An ambiguous thread has no property of its own; its link is the lead page of the property last texted, when known.
+  const link = p.kind === "ambiguous_thread" && p.linkPath?.startsWith("/leads/") ? ambiguousThreadLink(baseUrl, p) : buildLeadDeepLink(p.propertyId, { baseUrl });
   // Ambiguous thread: the existing hold copy with the existing needs_reply label; no new wording.
   if (p.kind === "ambiguous_thread") return `New hold needs review: ${escapeSlack(p.name)} (${escapeSlack(holdReasonLabel("needs_reply"))}). ${link}`;
   // Routing v2 owner alert: today's hold-alert copy with the approved v2 label.
