@@ -43,6 +43,8 @@ function fakeDb(tables: () => Tables, calls: Array<{ table: string; op: string; 
         in: (c: string, v: unknown[]) => (rec("in", c, v), filters.push((r) => v.includes(col(r, c))), q),
         is: (c: string, v: null) => (rec("is", c, v), filters.push((r) => (col(r, c) ?? null) === v), q),
         gte: (c: string, v: string) => (filters.push((r) => String(col(r, c)) >= v), q),
+        lte: (c: string, v: string) => (filters.push((r) => String(col(r, c)) <= v), q),
+        not: (c: string, op: string, v: null) => (rec(`not.${op}`, c, v), filters.push((r) => (col(r, c) ?? null) !== v), q),
         like: (c: string, v: string) => (filters.push((r) => String(col(r, c)).startsWith(v.replace(/%$/, ""))), q),
         or: () => q,
         order: (c: string, o?: { ascending?: boolean }) => (sorts.push([c, o?.ascending !== false]), q),
@@ -50,7 +52,7 @@ function fakeDb(tables: () => Tables, calls: Array<{ table: string; op: string; 
         range: (from: number, to: number) => ((offset = from), (limit = to - from + 1), q),
         then(resolve: (v: { data: unknown[] | null; error: { message: string } | null }) => void) {
           const rows = (tables()[table] ?? []).filter((r) => filters.every((f) => f(r)));
-          if (table === "hold_alert_deliveries")
+          if (table === "hold_alert_deliveries" || sorts.length === 1)
             rows.sort((a, b) => {
               for (const [c, asc] of sorts) {
                 const x = String(col(a, c)), y = String(col(b, c));
@@ -134,7 +136,65 @@ describe("ambiguous-thread loader predicate", () => {
     expect((await loadAmbiguousThreadAlerts(db, ORG, "2026-11-01T00:00:00.000Z", Date.parse(NOW))).promotions).toEqual([]);
   });
 
-  it("links: a contact's reply opens its own conversation; never a contact id", async () => {
+  const sent = (id: string, property_id: string | null, created_at: string, over: Partial<Row> = {}): Row => ({
+    id, org_id: ORG, direction: "outbound", channel: "sms", status: "delivered", contact_id: "c-1", conversation_id: `conv-${id}`, property_id, created_at, metadata: null, ...over,
+  });
+
+  it("links: opens the lead page of the property last texted before the reply, not the message thread", async () => {
+    const db = fakeDb(() => ({
+      messages: [
+        amb("m1", { contact_id: "c-1", conversation_id: "conv-9" }),
+        sent("o-old", "prop-old", "2026-10-01T10:00:00.000Z"),
+        sent("o-new", "prop-new", "2026-11-08T10:00:00.000Z"),
+        sent("o-after", "prop-after", "2026-11-09T11:55:00.000Z"),
+        sent("o-none", null, "2026-11-09T11:00:00.000Z"),
+        sent("o-other-contact", "prop-x", "2026-11-09T11:00:00.000Z", { contact_id: "c-2" }),
+        sent("o-other-org", "prop-y", "2026-11-09T11:00:00.000Z", { org_id: "org-2" }),
+        sent("o-email", "prop-z", "2026-11-09T11:00:00.000Z", { channel: "email" }),
+        sent("o-inbound", "prop-in", "2026-11-09T11:00:00.000Z", { direction: "inbound" }),
+        ...["pending", "queued", "scheduled", "paused", "failed"].map((status) => sent(`o-${status}`, `prop-${status}`, "2026-11-09T11:30:00.000Z", { status })),
+        sent("o-no-status", "prop-no-status", "2026-11-09T11:30:00.000Z", { status: null }),
+      ],
+      contacts: [contact],
+    }));
+    const [p] = (await loadAmbiguousThreadAlerts(db, ORG, "2026-11-09T00:00:00.000Z", Date.parse(NOW))).promotions;
+    expect(p!.linkPath).toBe("/leads/prop-new");
+    expect(p!.propertyId).toBeNull();
+    expect(hotPromotionSlackText(p!, BASE)).toBe(`New hold needs review: Testa (needs a reply). ${BASE}/leads/prop-new`);
+    expect(hotPromotionSmsText(p!, BASE)).toBe(`Hot hold: Testa (needs a reply). ${BASE}/leads/prop-new`);
+  });
+
+  it("links: a text marked sent counts the same as delivered", async () => {
+    const db = fakeDb(() => ({ messages: [amb("m1"), sent("o1", "prop-sent", "2026-11-08T10:00:00.000Z", { status: "sent" })], contacts: [contact] }));
+    const [p] = (await loadAmbiguousThreadAlerts(db, ORG, "2026-11-09T00:00:00.000Z", Date.parse(NOW))).promotions;
+    expect(p!.linkPath).toBe("/leads/prop-sent");
+  });
+
+  it.each(["error", "throw"] as const)("links: a failed property lookup (%s) still alerts, with the conversation link", async (mode) => {
+    const base = fakeDb(() => ({ messages: [amb("m1", { conversation_id: "conv-9" }), sent("o1", "prop-1", "2026-11-08T10:00:00.000Z")], contacts: [contact] })) as unknown as {
+      from: (t: string) => Record<string, (...a: unknown[]) => unknown>;
+    };
+    const db = {
+      from(table: string) {
+        const q = base.from(table);
+        const eq = q.eq!;
+        // Only the link lookup filters on direction = outbound.
+        q.eq = (c: unknown, v: unknown) => {
+          if (c === "direction" && v === "outbound") {
+            if (mode === "throw") throw new Error("boom");
+            q.then = (resolve: unknown) => (resolve as (v: unknown) => void)({ data: null, error: { message: "boom" } });
+          }
+          return eq(c, v);
+        };
+        return q;
+      },
+    } as never;
+    const r = await loadAmbiguousThreadAlerts(db, ORG, "2026-11-09T00:00:00.000Z", Date.parse(NOW));
+    expect(r.promotions).toHaveLength(1);
+    expect(r.promotions[0]!.linkPath).toBe("/messages?thread=conv-9");
+  });
+
+  it("links: a contact never texted about a property opens its own conversation; never a contact id", async () => {
     const db = fakeDb(() => ({ messages: [amb("m1", { contact_id: "c-1", conversation_id: "conv-9" })], contacts: [contact] }));
     const [p] = (await loadAmbiguousThreadAlerts(db, ORG, "2026-11-09T00:00:00.000Z", Date.parse(NOW))).promotions;
     expect(p!.linkPath).toBe("/messages?thread=conv-9");
@@ -151,6 +211,7 @@ describe("ambiguous-thread loader predicate", () => {
   it("link helper", () => {
     expect(ambiguousThreadLinkPath("abc")).toBe("/messages?thread=abc");
     expect(ambiguousThreadLinkPath(null)).toBe("/messages?filter=unknown");
+    expect(ambiguousThreadLinkPath("abc", "p 1")).toBe("/leads/p%201");
   });
 
   it("drain returns failed/pending rows with no property, lookback or watermark predicate, and skips finished ones", async () => {
@@ -350,7 +411,7 @@ describe("ambiguous-thread alerts end to end (fake store, real loaders)", () => 
       await runHoldAlertsForOrg(t.deps, ORG);
       await runHoldAlertsForOrg(t.deps, ORG);
       expect(t.sent.map((s) => s.channel)).toEqual(["slack", "sms"]);
-      expect(t.sent[1]!.text).toBe("Hot hold: Testa (needs a reply). https://app.example.com/messages?thread=conv-restamped");
+      expect(t.sent[1]!.text).toBe("Hot hold: Testa (needs a reply). https://app.example.com/leads/p-resolved");
     });
 
     it("recovery for an interrupted intent: Slack sent but the SMS row was never created -> SMS sent later, Slack not repeated", async () => {
@@ -390,7 +451,7 @@ describe("ambiguous-thread alerts end to end (fake store, real loaders)", () => 
       const t = setup({ messages: [resolvedLeadMsg()], properties: [leadProp], contacts: [contact] });
       await seedPartial(t.store);
       await runHoldAlertsForOrg(t.deps, ORG);
-      expect(t.sent.map((s) => [s.channel, s.text])).toEqual([["sms", "Hot hold: Testa (needs a reply). https://app.example.com/messages?thread=conv-1"]]);
+      expect(t.sent.map((s) => [s.channel, s.text])).toEqual([["sms", "Hot hold: Testa (needs a reply). https://app.example.com/leads/p1"]]);
       expect(t.store.rows.some((r) => r.holdKey.startsWith("lead_reply:"))).toBe(false);
     });
 

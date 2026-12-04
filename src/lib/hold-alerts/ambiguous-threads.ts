@@ -24,8 +24,13 @@ export const DRAIN_MAX_PAGES = 40;
 /** How far back unfinished ambiguous_thread:* delivery pairs are drained. */
 export const AMBIGUOUS_DRAIN_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** Opens the exact conversation, or the unknown-sender list when there is none. Never a contact id. */
-export function ambiguousThreadLinkPath(conversationId: string | null): string {
+/**
+ * Opens the lead page of the property this seller was last texted about (Jarrad:
+ * alerts open the lead, never the message thread). Only when no such property is
+ * known: the exact conversation, or the unknown-sender list. Never a contact id.
+ */
+export function ambiguousThreadLinkPath(conversationId: string | null, lastTextedPropertyId: string | null = null): string {
+  if (lastTextedPropertyId) return `/leads/${encodeURIComponent(lastTextedPropertyId)}`;
   return conversationId ? `/messages?thread=${encodeURIComponent(conversationId)}` : "/messages?filter=unknown";
 }
 
@@ -45,6 +50,42 @@ type Msg = {
  */
 const handledWithoutProperty = (m: Msg) => m.metadata?.keyword === "stop";
 const MSG_COLUMNS = "id, property_id, contact_id, conversation_id, created_at, metadata";
+
+/** Only texts that actually went out count as "texted" (same positive list as the Slack transcript). */
+const SENT_OUTBOUND: readonly string[] = ["sent", "delivered"];
+
+/** Parallel lookups per batch when finding the property each reply's contact was last texted about. */
+const LINK_LOOKUP_BATCH = 10;
+
+/**
+ * Link target only: the reply's own property once someone resolved it; otherwise the
+ * property of our most recent text that actually went out to this contact at or before
+ * the reply. Read-only. It does not attach the reply to that property and changes no
+ * threading; a failed or empty lookup just leaves the conversation link in place.
+ */
+async function lastTextedPropertyId(db: LooseSupabase, orgId: string, m: Msg): Promise<string | null> {
+  if (m.property_id) return m.property_id;
+  if (!m.contact_id) return null;
+  try {
+    const { data, error } = await db
+      .from("messages")
+      .select("property_id, created_at")
+      .eq("org_id", orgId)
+      .eq("contact_id", m.contact_id)
+      .eq("direction", "outbound")
+      .eq("channel", "sms")
+      .in("status", [...SENT_OUTBOUND])
+      .not("property_id", "is", null)
+      .lte("created_at", m.created_at)
+      .order("created_at", { ascending: false })
+      .limit(1);
+    if (error) return null;
+    const id = ((data ?? []) as Array<{ property_id: string | null }>)[0]?.property_id;
+    return typeof id === "string" && id ? id : null;
+  } catch {
+    return null;
+  }
+}
 
 type DeliveryLite = { hold_key: string; channel: string; status: string; attempts: number; recipient_user_id: string };
 
@@ -176,6 +217,13 @@ export async function loadAmbiguousThreadAlerts(
     }
   }
 
+  const linkProperty = new Map<string, string | null>();
+  for (let i = 0; i < all.length; i += LINK_LOOKUP_BATCH) {
+    const batch = all.slice(i, i + LINK_LOOKUP_BATCH);
+    const found = await Promise.all(batch.map(({ m }) => lastTextedPropertyId(db, orgId, m)));
+    batch.forEach(({ m }, j) => linkProperty.set(m.id, found[j] ?? null));
+  }
+
   const promotions: HotPromotion[] = all.map(({ m, drained: isDrained }) => ({
     propertyId: null,
     assigneeUserId: "",
@@ -184,8 +232,8 @@ export async function loadAmbiguousThreadAlerts(
     kind: "ambiguous_thread" as const,
     key: ambiguousThreadKey(m.id),
     inboundId: m.id,
-    // Read at send time: after "Resolve to property" the link follows the restamped conversation.
-    linkPath: ambiguousThreadLinkPath(m.conversation_id),
+    // Read at send time. The lead page of the property last texted; the conversation only when none is known.
+    linkPath: ambiguousThreadLinkPath(m.conversation_id, linkProperty.get(m.id) ?? null),
     ...(isDrained ? { drained: true } : {}),
   }));
   return { promotions, complete };
