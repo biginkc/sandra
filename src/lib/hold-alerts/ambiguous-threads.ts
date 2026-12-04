@@ -51,15 +51,20 @@ type Msg = {
 const handledWithoutProperty = (m: Msg) => m.metadata?.keyword === "stop";
 const MSG_COLUMNS = "id, property_id, contact_id, conversation_id, created_at, metadata";
 
+/** Only texts that actually went out count as "texted" (same positive list as the Slack transcript). */
+const SENT_OUTBOUND: readonly string[] = ["sent", "delivered"];
+
 /** Parallel lookups per batch when finding the property each reply's contact was last texted about. */
 const LINK_LOOKUP_BATCH = 10;
 
 /**
- * Link target only: the property of our most recent text to this contact at or before
+ * Link target only: the reply's own property once someone resolved it; otherwise the
+ * property of our most recent text that actually went out to this contact at or before
  * the reply. Read-only. It does not attach the reply to that property and changes no
  * threading; a failed or empty lookup just leaves the conversation link in place.
  */
 async function lastTextedPropertyId(db: LooseSupabase, orgId: string, m: Msg): Promise<string | null> {
+  if (m.property_id) return m.property_id;
   if (!m.contact_id) return null;
   try {
     const { data, error } = await db
@@ -69,6 +74,7 @@ async function lastTextedPropertyId(db: LooseSupabase, orgId: string, m: Msg): P
       .eq("contact_id", m.contact_id)
       .eq("direction", "outbound")
       .eq("channel", "sms")
+      .in("status", [...SENT_OUTBOUND])
       .not("property_id", "is", null)
       .lte("created_at", m.created_at)
       .order("created_at", { ascending: false })
