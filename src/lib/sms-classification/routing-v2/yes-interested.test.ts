@@ -6,7 +6,9 @@ vi.mock("@/lib/errors/report", () => ({ reportError: h.reportError }));
 
 import { ALL_OFF, parseRoutingV2Flags, type RoutingV2Flags } from "./flags";
 import type { StoredLiveEvidence } from "./live-dispatch";
-import { isYesInterestedDecision, isYesInterestedRoad, promoteYesToInterested, shouldPromoteYesToInterested, storedMainRoad, storedSaidNotInterested } from "./yes-interested";
+import { APPROVED_REPLY_TEXTS } from "@/lib/ai-responder/approved-reply-texts";
+
+import { demoteInterestedOnNo, newerInboundExists, noFromInterestedOutcomeDemotes, inboundNotAYesReason, isCheckBackReaction, isCheckBackText, isNoFromInterestedRoad, previousOutboundIsCheckBack, isYesInterestedDecision, isYesInterestedRoad, promoteYesToInterested, shouldPromoteYesToInterested, storedMainRoad, storedSaidNotInterested } from "./yes-interested";
 
 const PROPERTY = "11111111-1111-4111-8111-111111111111";
 const YES = ["book_appointment", "reaction+book_appointment", "driving_reply+book_appointment", "ALERT_call_me", "price_check", "ALERT_reason_to_sell"];
@@ -199,4 +201,177 @@ describe("promoteYesToInterested", () => {
     const { client } = fake({ status: "prospect", is_dnc_locked: false });
     expect(await promoteYesToInterested(client, { propertyId: PROPERTY, inboundMessageId: "in1" })).toEqual({ kind: "error" });
   });
+});
+
+const NI = APPROVED_REPLY_TEXTS.not_interested;
+const NURTURE = APPROVED_REPLY_TEXTS.nurture;
+
+describe("check-back answers and Dislikes are not a yes (owner decision 2026-12-06)", () => {
+  it.each([
+    `Liked “${NI.slice(0, 60)}…”`,
+    `Liked “${NI.slice(0, 60)}…`,
+    `Liked "${NI.slice(0, 40)}..."`,
+    `Loved '${NI}'`,
+    `Emphasized “${NURTURE}”`,
+    `Liked “${NI.slice(0, 30).replace(/ /g, "  ")}…”`,
+  ])("a reaction to a check-back text: %s", (body) => {
+    expect(isCheckBackReaction(body)).toBe(true);
+    expect(inboundNotAYesReason(body)).toBe("check_back_answer");
+  });
+
+  it.each([
+    "Liked “synthetic other outbound text one”",
+    `Liked “${NI.slice(0, 15)}…”`,
+    `Liked “${NI.slice(0, 40)}xyz…”`,
+    `Sure ${NI}`,
+    "Yes please call me",
+  ])("not a check-back reaction: %s", (body) => {
+    expect(isCheckBackReaction(body)).toBe(false);
+    expect(inboundNotAYesReason(body)).toBeNull();
+  });
+
+  it.each([
+    "Disliked “synthetic other outbound text two”",
+    `Disliked “${NI.slice(0, 60)}…”`,
+    "disliked 'synthetic other outbound text'",
+  ])("a Dislike never promotes: %s", (body) => expect(inboundNotAYesReason(body)).toBe("disliked_reaction"));
+
+  it("previous outbound equality is whitespace-normalised and only for the check-back texts", () => {
+    expect(isCheckBackText(NI)).toBe(true);
+    expect(isCheckBackText(NURTURE)).toBe(true);
+    expect(isCheckBackText(`  ${NI.replace(/ /g, "\n ")}  `)).toBe(true);
+    expect(isCheckBackText(APPROVED_REPLY_TEXTS.wrong_number)).toBe(false);
+    expect(isCheckBackText(NI.slice(0, 60))).toBe(false);
+    expect(isCheckBackText(null)).toBe(false);
+  });
+});
+
+function fakeMessages(opts: { inbound?: { created_at: string } | null; prev?: { body: string } | null; inboundError?: boolean; prevError?: boolean }) {
+  const calls: Array<Array<[string, unknown]>> = [];
+  const client = {
+    from: () => {
+      const ops: Array<[string, unknown]> = [];
+      calls.push(ops);
+      const c: Record<string, unknown> = {};
+      for (const m of ["select", "eq", "not", "lt", "order", "limit"]) c[m] = (...a: unknown[]) => { ops.push([m, a]); return c; };
+      c.maybeSingle = async () => {
+        const isInbound = calls.length === 1;
+        if (isInbound) return opts.inboundError ? { data: null, error: { message: "boom" } } : { data: opts.inbound === undefined ? { created_at: "2026-12-01T00:00:00Z" } : opts.inbound, error: null };
+        return opts.prevError ? { data: null, error: { message: "boom" } } : { data: opts.prev ?? null, error: null };
+      };
+      return c;
+    },
+  };
+  return { client: client as never, calls };
+}
+
+describe("previousOutboundIsCheckBack", () => {
+  beforeEach(() => { h.reportError.mockReset(); });
+
+  it.each([NI, NURTURE])("true when the previous outbound is a check-back text", async (body) => {
+    const { client, calls } = fakeMessages({ prev: { body } });
+    expect(await previousOutboundIsCheckBack(client, { propertyId: PROPERTY, inboundMessageId: "in1" })).toBe(true);
+    expect(calls[1]).toEqual(expect.arrayContaining([
+      ["eq", ["property_id", PROPERTY]], ["eq", ["channel", "sms"]], ["eq", ["direction", "outbound"]],
+      ["not", ["sent_at", "is", null]], ["lt", ["sent_at", "2026-12-01T00:00:00Z"]], ["order", ["sent_at", { ascending: false }]], ["limit", [1]],
+    ]));
+  });
+
+  it("false for another outbound or none", async () => {
+    expect(await previousOutboundIsCheckBack(fakeMessages({ prev: { body: "synthetic other outbound text" } }).client, { propertyId: PROPERTY, inboundMessageId: "in1" })).toBe(false);
+    expect(await previousOutboundIsCheckBack(fakeMessages({ prev: null }).client, { propertyId: PROPERTY, inboundMessageId: "in1" })).toBe(false);
+  });
+
+  it.each([{ inboundError: true }, { prevError: true }, { inbound: null }])("fails closed and reports on %j", async (o) => {
+    expect(await previousOutboundIsCheckBack(fakeMessages(o).client, { propertyId: PROPERTY, inboundMessageId: "in1" })).toBe("error");
+    expect(h.reportError).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("demoteInterestedOnNo", () => {
+  beforeEach(() => { h.recordLeadEvent.mockReset(); h.reportError.mockReset(); });
+  const run = (client: never) => demoteInterestedOnNo(client, { propertyId: PROPERTY, inboundMessageId: "in1", reason: "routing_v2:stop" });
+
+  it("roads", () => {
+    for (const r of ["not_interested_drip", "stop", "wrong_number_close"]) expect(isNoFromInterestedRoad(r)).toBe(true);
+    for (const r of ["maybe_later_drip", "book_appointment", "not_interested", null, undefined]) expect(isNoFromInterestedRoad(r)).toBe(false);
+  });
+
+  it("moves interested to prospect with a CAS and one event with a source id", async () => {
+    const { client, updates } = fake({ status: "interested", is_dnc_locked: false });
+    expect(await run(client)).toEqual({ kind: "moved", from: "interested" });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].patch).toMatchObject({ status: "prospect" });
+    expect(updates[0].filters).toEqual([["id", PROPERTY], ["status", "interested"], ["is_dnc_locked", false]]);
+    expect(h.recordLeadEvent).toHaveBeenCalledExactlyOnceWith({
+      propertyId: PROPERTY, eventType: "status_changed", actorType: "system",
+      payload: { from: "interested", to: "prospect", reason: "routing_v2:stop" }, sourceType: "routing_v2_no_from_interested", sourceId: "in1",
+    });
+  });
+
+  it.each(["prospect", "new_lead", "contacted", "offer_sent", "under_contract", "closed", "dead"])("leaves %s alone (a replay is a skip)", async (status) => {
+    const { client, updates } = fake({ status, is_dnc_locked: false });
+    expect(await run(client)).toEqual({ kind: "skipped", reason: "not_interested_status" });
+    expect(updates).toHaveLength(0);
+    expect(h.recordLeadEvent).not.toHaveBeenCalled();
+  });
+
+  it("skips a DNC-locked row without writing", async () => {
+    const { client, updates } = fake({ status: "interested", is_dnc_locked: true });
+    expect(await run(client)).toEqual({ kind: "skipped", reason: "dnc_locked" });
+    expect(updates).toHaveLength(0);
+    expect(h.recordLeadEvent).not.toHaveBeenCalled();
+  });
+
+  it("only committed no outcomes demote", () => {
+    const o = (outcome: string) => ({ outcome });
+    expect(noFromInterestedOutcomeDemotes("not_interested_drip", o("auto_closed"))).toBe(true);
+    expect(noFromInterestedOutcomeDemotes("wrong_number_close", o("auto_closed"))).toBe(true);
+    expect(noFromInterestedOutcomeDemotes("stop", o("opted_out"))).toBe(true);
+    expect(noFromInterestedOutcomeDemotes("stop", o("escalated"))).toBe(true);
+    for (const x of ["skipped", "retry", "escalated", "opted_out"]) {
+      expect(noFromInterestedOutcomeDemotes("not_interested_drip", o(x))).toBe(false);
+      expect(noFromInterestedOutcomeDemotes("wrong_number_close", o(x))).toBe(false);
+    }
+    for (const x of ["skipped", "retry", "auto_closed"]) expect(noFromInterestedOutcomeDemotes("stop", o(x))).toBe(false);
+    expect(noFromInterestedOutcomeDemotes("book_appointment", o("auto_closed"))).toBe(false);
+  });
+
+  it("not found", async () => {
+    expect(await run(fake(null).client)).toEqual({ kind: "skipped", reason: "not_found" });
+  });
+
+  it("lost CAS race: no event", async () => {
+    expect(await run(fake({ status: "interested", is_dnc_locked: false }, { moved: false }).client)).toEqual({ kind: "skipped", reason: "lost_race" });
+    expect(h.recordLeadEvent).not.toHaveBeenCalled();
+  });
+
+  it("errors are reported and swallowed", async () => {
+    expect(await run(fake({ status: "interested", is_dnc_locked: false }, { updateError: true }).client)).toEqual({ kind: "error" });
+    h.recordLeadEvent.mockRejectedValueOnce(new Error("ledger down"));
+    expect(await run(fake({ status: "interested", is_dnc_locked: false }).client)).toEqual({ kind: "error" });
+    expect(h.reportError).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("newerInboundExists (shared fail-closed freshness check)", () => {
+  function db(opts: { me?: { created_at: string } | null; meError?: boolean; newer?: Array<{ id: string; created_at: string }>; newerError?: boolean }) {
+    let n = 0;
+    return {
+      from: () => {
+        n += 1;
+        const first = n === 1;
+        const c: Record<string, unknown> = {};
+        for (const m of ["select", "eq", "gte", "neq", "limit"]) c[m] = () => c;
+        c.maybeSingle = async () => (opts.meError ? { data: null, error: { message: "boom" } } : { data: opts.me === undefined ? { created_at: "2026-12-01T00:00:00Z" } : opts.me, error: null });
+        c.then = (res: (v: unknown) => unknown) => res(first ? null : opts.newerError ? { data: null, error: { message: "boom" } } : { data: opts.newer ?? [], error: null });
+        return c;
+      },
+    } as never;
+  }
+  it("no newer inbound = no", async () => expect(await newerInboundExists(db({}), PROPERTY, "in1")).toBe("no"));
+  it("a later inbound = yes", async () =>
+    expect(await newerInboundExists(db({ newer: [{ id: "in2", created_at: "2026-12-01T00:01:00Z" }] }), PROPERTY, "in1")).toBe("yes"));
+  it.each([{ meError: true }, { me: null }, { newerError: true }])("unknown = error (%j)", async (o) =>
+    expect(await newerInboundExists(db(o), PROPERTY, "in1")).toBe("error"));
 });

@@ -79,6 +79,8 @@ import {
 } from "@/lib/pipeline-runs";
 import { scheduleRoutingV2Shadow } from "@/lib/sms-classification/routing-v2/shadow";
 import { recordRoutingV2Audit } from "@/lib/sms-classification/routing-v2/live-dispatch";
+import { readRoutingV2FlagsResult, v2SliceAllowed } from "@/lib/sms-classification/routing-v2/flags";
+import { demoteInterestedOnNo, newerInboundExists } from "@/lib/sms-classification/routing-v2/yes-interested";
 import { upgradeNormaHoldPauses } from "@/lib/norma";
 import { HOSTILE_NEEDS_CONFIRM_REASON, OPTOUT_PHRASE_NEEDS_CONFIRM_REASON, isHostileInbound } from "@/lib/ai-responder/hostile";
 import { applyPhoneLevelOptOut } from "./opt-out-phone";
@@ -2071,6 +2073,52 @@ async function recordKeywordExitRun(
     conversationId: args.insertOutcome.conversationId ?? null,
     note: `${args.gate}:${args.reason}`,
   });
+  // Owner decision 2026-12-06: a later no moves an Interested seller back to Prospect. Keyword
+  // exits never reach the v2 engine, so demote here (same yes_interested slice), after the response.
+  if (keywordExitDemotesInterested(args.gate) && args.orgId && args.insertOutcome.propertyId && args.insertOutcome.messageId) {
+    scheduleNoFromInterested(supabase, {
+      orgId: args.orgId,
+      propertyId: args.insertOutcome.propertyId,
+      inboundMessageId: args.insertOutcome.messageId,
+      reason: args.gate,
+    });
+  }
+}
+
+const NO_FROM_INTERESTED_GATES: ReadonlySet<string> = new Set(["stop_keyword", "dnc_keyword", "wrong_number_keyword"]);
+
+/** Exactly the stop, DNC and wrong-number keyword exits demote; help and every other gate do not. */
+export function keywordExitDemotesInterested(gate: string): boolean {
+  return NO_FROM_INTERESTED_GATES.has(gate);
+}
+
+/** The after-response task: flags unreadable, the yes_interested slice off, or a newer (or unknown) inbound = do nothing. Never throws. */
+export async function demoteInterestedAfterKeywordExit(
+  supabase: SupabaseClient<Database>,
+  input: { orgId: string; propertyId: string; inboundMessageId: string; reason: string },
+): Promise<void> {
+  try {
+    const flags = await readRoutingV2FlagsResult(supabase, input.orgId);
+    if (!flags.ok || !v2SliceAllowed(flags.flags, "yes_interested", input.propertyId)) return;
+    // An older no never demotes after a newer seller text; an unknown answer is a skip.
+    if ((await newerInboundExists(supabase, input.propertyId, input.inboundMessageId)) !== "no") return;
+    await demoteInterestedOnNo(supabase, { propertyId: input.propertyId, inboundMessageId: input.inboundMessageId, reason: input.reason });
+  } catch (e) {
+    reportError(e, { tags: { surface: "routing_v2_no_from_interested" } });
+  }
+}
+
+/** After the response (never delays or alters the live path). */
+function scheduleNoFromInterested(
+  supabase: SupabaseClient<Database>,
+  input: { orgId: string; propertyId: string; inboundMessageId: string; reason: string },
+): void {
+  const task = () => demoteInterestedAfterKeywordExit(supabase, input);
+  try {
+    after(task);
+  } catch {
+    void task();
+  }
 }
 
 /** Routing v2 AUDIT, after the response (never delays or alters the live path). */
