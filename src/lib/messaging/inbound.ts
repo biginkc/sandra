@@ -79,6 +79,8 @@ import {
 } from "@/lib/pipeline-runs";
 import { scheduleRoutingV2Shadow } from "@/lib/sms-classification/routing-v2/shadow";
 import { recordRoutingV2Audit } from "@/lib/sms-classification/routing-v2/live-dispatch";
+import { readRoutingV2FlagsResult, v2SliceAllowed } from "@/lib/sms-classification/routing-v2/flags";
+import { demoteInterestedOnNo } from "@/lib/sms-classification/routing-v2/yes-interested";
 import { upgradeNormaHoldPauses } from "@/lib/norma";
 import { HOSTILE_NEEDS_CONFIRM_REASON, OPTOUT_PHRASE_NEEDS_CONFIRM_REASON, isHostileInbound } from "@/lib/ai-responder/hostile";
 import { applyPhoneLevelOptOut } from "./opt-out-phone";
@@ -2071,6 +2073,39 @@ async function recordKeywordExitRun(
     conversationId: args.insertOutcome.conversationId ?? null,
     note: `${args.gate}:${args.reason}`,
   });
+  // Owner decision 2026-12-06: a later no moves an Interested seller back to Prospect. Keyword
+  // exits never reach the v2 engine, so demote here (same yes_interested slice), after the response.
+  if (NO_FROM_INTERESTED_GATES.has(args.gate) && args.orgId && args.insertOutcome.propertyId && args.insertOutcome.messageId) {
+    scheduleNoFromInterested(supabase, {
+      orgId: args.orgId,
+      propertyId: args.insertOutcome.propertyId,
+      inboundMessageId: args.insertOutcome.messageId,
+      reason: args.gate,
+    });
+  }
+}
+
+const NO_FROM_INTERESTED_GATES: ReadonlySet<string> = new Set(["stop_keyword", "dnc_keyword", "wrong_number_keyword"]);
+
+/** After the response (never delays or alters the live path); a flags read failure does nothing. */
+function scheduleNoFromInterested(
+  supabase: SupabaseClient<Database>,
+  input: { orgId: string; propertyId: string; inboundMessageId: string; reason: string },
+): void {
+  const task = async () => {
+    try {
+      const flags = await readRoutingV2FlagsResult(supabase, input.orgId);
+      if (!flags.ok || !v2SliceAllowed(flags.flags, "yes_interested", input.propertyId)) return;
+      await demoteInterestedOnNo(supabase, { propertyId: input.propertyId, inboundMessageId: input.inboundMessageId, reason: input.reason });
+    } catch (e) {
+      reportError(e, { tags: { surface: "routing_v2_no_from_interested" } });
+    }
+  };
+  try {
+    after(task);
+  } catch {
+    void task();
+  }
 }
 
 /** Routing v2 AUDIT, after the response (never delays or alters the live path). */

@@ -24,6 +24,13 @@ export function isNotInterestedPhrase(reply: string): boolean {
   return NOT_INTERESTED_PHRASES.has(norm);
 }
 
+/** A tapback reaction ("Liked “…”"): its kind and the quoted text after the opening quote, else null. */
+export function parseReaction(reply: string): { kind: string; quoted: string } | null {
+  const m = REACTION.exec(reply);
+  if (!m) return null;
+  return { kind: m[1], quoted: reply.slice(m[0].length) };
+}
+
 export function codePreCheck(reply: string): CodeCheck | null {
   if (REACTION.test(reply)) return "reaction";
   if (BOUNCE.test(reply)) return "bad_number";

@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
+import { APPROVED_REPLY_TEXTS } from "@/lib/ai-responder/approved-reply-texts";
 import { reportError } from "@/lib/errors/report";
 import { LEAD_EVENT_TYPES, recordLeadEvent } from "@/lib/events";
 import type { Database } from "@/lib/supabase/types";
@@ -7,6 +8,7 @@ import type { Database } from "@/lib/supabase/types";
 import { v2SliceAllowed, type RoutingV2Flags } from "./flags";
 import type { StoredLiveEvidence } from "./live-dispatch";
 import { DEFAULT_CUTOFF } from "./order";
+import { parseReaction } from "./route";
 
 /**
  * A "yes" text moves the seller to Interested so Norma calls them (owner decision 2026-12-03).
@@ -156,6 +158,147 @@ export async function promoteYesToInterested(
     reportError(e, {
       tags: { surface: "routing_v2_yes_interested" },
       extra: { propertyId, inboundMessageId },
+    });
+    return { kind: "error" };
+  }
+}
+
+/**
+ * Owner decision 2026-12-06: "a Like or a yes that answers our check-back text is not a yes; a
+ * Dislike is not a yes; a later no moves an Interested seller back to Prospect". The check-back
+ * texts are exactly these approved replies, used by reference (never copied).
+ */
+export const CHECK_BACK_TEXTS: readonly string[] = [APPROVED_REPLY_TEXTS.not_interested, APPROVED_REPLY_TEXTS.nurture];
+
+/** Straight quotes for curly ones, single spaces, trimmed. */
+function normaliseText(s: string): string {
+  return s.replace(/[“”„‟″]/g, '"').replace(/[‘’‚‛′]/g, "'").replace(/\s+/g, " ").trim();
+}
+
+/** Whitespace/quote-normalised equality with one of the check-back texts. */
+export function isCheckBackText(body: string | null | undefined): boolean {
+  if (typeof body !== "string") return false;
+  const n = normaliseText(body);
+  return CHECK_BACK_TEXTS.some((t) => normaliseText(t) === n);
+}
+
+/**
+ * A reaction whose quoted text is a check-back text. Carriers truncate the quote ("…" or "...")
+ * and use straight or curly quotes, so the quote (closing quote and ellipsis stripped) must be at
+ * least 20 characters and a prefix of (or equal to) a check-back text.
+ */
+export function isCheckBackReaction(body: string): boolean {
+  const r = parseReaction(body);
+  if (!r) return false;
+  let q = normaliseText(r.quoted);
+  for (let prev = ""; prev !== q;) {
+    prev = q;
+    q = q.replace(/["']+$/, "").replace(/(…|\.\.\.)$/, "").trim();
+  }
+  if (q.length < 20) return false;
+  return CHECK_BACK_TEXTS.some((t) => normaliseText(t).startsWith(q));
+}
+
+export type NotAYesReason = "disliked_reaction" | "check_back_answer";
+
+/** From the seller text alone: a Dislike, or a reaction to a check-back text, is never a yes. */
+export function inboundNotAYesReason(body: string): NotAYesReason | null {
+  const r = parseReaction(body);
+  if (r && r.kind.toLowerCase() === "disliked") return "disliked_reaction";
+  if (isCheckBackReaction(body)) return "check_back_answer";
+  return null;
+}
+
+/**
+ * Was the property's newest outbound SMS sent before this inbound exactly a check-back text?
+ * `"error"` on any read failure (callers fail closed). Never throws.
+ */
+export async function previousOutboundIsCheckBack(
+  supabase: SupabaseClient<Database>,
+  args: { propertyId: string; inboundMessageId: string },
+): Promise<boolean | "error"> {
+  try {
+    const { data: inbound, error: inboundError } = await supabase
+      .from("messages")
+      .select("created_at")
+      .eq("id", args.inboundMessageId)
+      .maybeSingle();
+    if (inboundError) throw inboundError;
+    if (!inbound?.created_at) throw new Error("inbound message not found");
+    const { data: prev, error: prevError } = await supabase
+      .from("messages")
+      .select("body")
+      .eq("property_id", args.propertyId)
+      .eq("channel", "sms")
+      .eq("direction", "outbound")
+      .lt("created_at", inbound.created_at)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (prevError) throw prevError;
+    return isCheckBackText(prev?.body);
+  } catch (e) {
+    reportError(e, { tags: { surface: "routing_v2_yes_interested" }, extra: { ...args, step: "previous_outbound" } });
+    return "error";
+  }
+}
+
+/** Exactly these roads are a later "no" that moves an Interested seller back to Prospect. */
+export const NO_FROM_INTERESTED_ROADS: ReadonlySet<string> = new Set(["not_interested_drip", "stop", "wrong_number_close"]);
+
+export function isNoFromInterestedRoad(road: string | null | undefined): boolean {
+  return typeof road === "string" && NO_FROM_INTERESTED_ROADS.has(road);
+}
+
+export const NO_FROM_INTERESTED_SOURCE_TYPE = "routing_v2_no_from_interested";
+
+export type DemoteNoResult =
+  | { kind: "moved"; from: "interested" }
+  | { kind: "skipped"; reason: "not_found" | "not_interested_status" | "lost_race" }
+  | { kind: "error" };
+
+/**
+ * Compare-and-set 'interested' -> 'prospect' (any other status is left alone), then record one
+ * STATUS_CHANGED lead event keyed to the inbound message. Never throws.
+ */
+export async function demoteInterestedOnNo(
+  supabase: SupabaseClient<Database>,
+  args: { propertyId: string; inboundMessageId: string; reason: string },
+): Promise<DemoteNoResult> {
+  const { propertyId, inboundMessageId, reason } = args;
+  try {
+    const { data: current, error: readError } = await supabase
+      .from("properties")
+      .select("status")
+      .eq("id", propertyId)
+      .maybeSingle();
+    if (readError) throw readError;
+    if (!current) return { kind: "skipped", reason: "not_found" };
+    if (current.status !== "interested") return { kind: "skipped", reason: "not_interested_status" };
+
+    const { data: moved, error: updateError } = await supabase
+      .from("properties")
+      .update({ status: "prospect", updated_at: new Date().toISOString() })
+      .eq("id", propertyId)
+      .eq("status", "interested")
+      .select("id")
+      .maybeSingle();
+    if (updateError) throw updateError;
+    if (!moved) return { kind: "skipped", reason: "lost_race" };
+
+    await recordLeadEvent({
+      propertyId,
+      eventType: LEAD_EVENT_TYPES.STATUS_CHANGED,
+      actorType: "system",
+      payload: { from: "interested", to: "prospect", reason },
+      sourceType: NO_FROM_INTERESTED_SOURCE_TYPE,
+      sourceId: inboundMessageId,
+    });
+    return { kind: "moved", from: "interested" };
+  } catch (e) {
+    reportError(e, {
+      tags: { surface: "routing_v2_no_from_interested" },
+      extra: { propertyId, inboundMessageId, reason },
     });
     return { kind: "error" };
   }
