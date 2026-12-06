@@ -8,7 +8,7 @@ import { ALL_OFF, parseRoutingV2Flags, type RoutingV2Flags } from "./flags";
 import type { StoredLiveEvidence } from "./live-dispatch";
 import { APPROVED_REPLY_TEXTS } from "@/lib/ai-responder/approved-reply-texts";
 
-import { demoteInterestedOnNo, inboundNotAYesReason, isCheckBackReaction, isCheckBackText, isNoFromInterestedRoad, previousOutboundIsCheckBack, isYesInterestedDecision, isYesInterestedRoad, promoteYesToInterested, shouldPromoteYesToInterested, storedMainRoad, storedSaidNotInterested } from "./yes-interested";
+import { demoteInterestedOnNo, noFromInterestedOutcomeDemotes, inboundNotAYesReason, isCheckBackReaction, isCheckBackText, isNoFromInterestedRoad, previousOutboundIsCheckBack, isYesInterestedDecision, isYesInterestedRoad, promoteYesToInterested, shouldPromoteYesToInterested, storedMainRoad, storedSaidNotInterested } from "./yes-interested";
 
 const PROPERTY = "11111111-1111-4111-8111-111111111111";
 const YES = ["book_appointment", "reaction+book_appointment", "driving_reply+book_appointment", "ALERT_call_me", "price_check", "ALERT_reason_to_sell"];
@@ -220,7 +220,7 @@ describe("check-back answers and Dislikes are not a yes (owner decision 2026-12-
   });
 
   it.each([
-    "Liked “Hi, are you the owner of the house on Main St? Would you consider an offer?”",
+    "Liked “synthetic other outbound text one”",
     `Liked “${NI.slice(0, 15)}…”`,
     `Liked “${NI.slice(0, 40)}xyz…”`,
     `Sure ${NI}`,
@@ -231,9 +231,9 @@ describe("check-back answers and Dislikes are not a yes (owner decision 2026-12-
   });
 
   it.each([
-    "Disliked “Hi, are you the owner of the house on Main St?”",
+    "Disliked “synthetic other outbound text two”",
     `Disliked “${NI.slice(0, 60)}…”`,
-    "disliked 'Would you consider an offer?'",
+    "disliked 'synthetic other outbound text'",
   ])("a Dislike never promotes: %s", (body) => expect(inboundNotAYesReason(body)).toBe("disliked_reaction"));
 
   it("previous outbound equality is whitespace-normalised and only for the check-back texts", () => {
@@ -278,7 +278,7 @@ describe("previousOutboundIsCheckBack", () => {
   });
 
   it("false for another outbound or none", async () => {
-    expect(await previousOutboundIsCheckBack(fakeMessages({ prev: { body: "Would you consider an offer?" } }).client, { propertyId: PROPERTY, inboundMessageId: "in1" })).toBe(false);
+    expect(await previousOutboundIsCheckBack(fakeMessages({ prev: { body: "synthetic other outbound text" } }).client, { propertyId: PROPERTY, inboundMessageId: "in1" })).toBe(false);
     expect(await previousOutboundIsCheckBack(fakeMessages({ prev: null }).client, { propertyId: PROPERTY, inboundMessageId: "in1" })).toBe(false);
   });
 
@@ -302,7 +302,7 @@ describe("demoteInterestedOnNo", () => {
     expect(await run(client)).toEqual({ kind: "moved", from: "interested" });
     expect(updates).toHaveLength(1);
     expect(updates[0].patch).toMatchObject({ status: "prospect" });
-    expect(updates[0].filters).toEqual([["id", PROPERTY], ["status", "interested"]]);
+    expect(updates[0].filters).toEqual([["id", PROPERTY], ["status", "interested"], ["is_dnc_locked", false]]);
     expect(h.recordLeadEvent).toHaveBeenCalledExactlyOnceWith({
       propertyId: PROPERTY, eventType: "status_changed", actorType: "system",
       payload: { from: "interested", to: "prospect", reason: "routing_v2:stop" }, sourceType: "routing_v2_no_from_interested", sourceId: "in1",
@@ -314,6 +314,27 @@ describe("demoteInterestedOnNo", () => {
     expect(await run(client)).toEqual({ kind: "skipped", reason: "not_interested_status" });
     expect(updates).toHaveLength(0);
     expect(h.recordLeadEvent).not.toHaveBeenCalled();
+  });
+
+  it("skips a DNC-locked row without writing", async () => {
+    const { client, updates } = fake({ status: "interested", is_dnc_locked: true });
+    expect(await run(client)).toEqual({ kind: "skipped", reason: "dnc_locked" });
+    expect(updates).toHaveLength(0);
+    expect(h.recordLeadEvent).not.toHaveBeenCalled();
+  });
+
+  it("only committed no outcomes demote", () => {
+    const o = (outcome: string) => ({ outcome });
+    expect(noFromInterestedOutcomeDemotes("not_interested_drip", o("auto_closed"))).toBe(true);
+    expect(noFromInterestedOutcomeDemotes("wrong_number_close", o("auto_closed"))).toBe(true);
+    expect(noFromInterestedOutcomeDemotes("stop", o("opted_out"))).toBe(true);
+    expect(noFromInterestedOutcomeDemotes("stop", o("escalated"))).toBe(true);
+    for (const x of ["skipped", "retry", "escalated", "opted_out"]) {
+      expect(noFromInterestedOutcomeDemotes("not_interested_drip", o(x))).toBe(false);
+      expect(noFromInterestedOutcomeDemotes("wrong_number_close", o(x))).toBe(false);
+    }
+    for (const x of ["skipped", "retry", "auto_closed"]) expect(noFromInterestedOutcomeDemotes("stop", o(x))).toBe(false);
+    expect(noFromInterestedOutcomeDemotes("book_appointment", o("auto_closed"))).toBe(false);
   });
 
   it("not found", async () => {

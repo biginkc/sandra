@@ -252,11 +252,25 @@ export function isNoFromInterestedRoad(road: string | null | undefined): boolean
   return typeof road === "string" && NO_FROM_INTERESTED_ROADS.has(road);
 }
 
+/**
+ * Which committed outcomes of a no road demote: the applied not_interested transition and the
+ * wrong-number close (applied / replayed / this-property close) = auto_closed; a stop that was
+ * suppressed (opted_out) or held for a person (escalated). Never: superseded, phone_suppressed
+ * or any other skip, a retry (not settled), or a hold on a non-stop road (context changed,
+ * no sequence, failures).
+ */
+export function noFromInterestedOutcomeDemotes(road: string | null | undefined, outcome: { outcome: string }): boolean {
+  if (!isNoFromInterestedRoad(road)) return false;
+  if (outcome.outcome === "auto_closed") return road !== "stop";
+  if (road === "stop") return outcome.outcome === "opted_out" || outcome.outcome === "escalated";
+  return false;
+}
+
 export const NO_FROM_INTERESTED_SOURCE_TYPE = "routing_v2_no_from_interested";
 
 export type DemoteNoResult =
   | { kind: "moved"; from: "interested" }
-  | { kind: "skipped"; reason: "not_found" | "not_interested_status" | "lost_race" }
+  | { kind: "skipped"; reason: "not_found" | "not_interested_status" | "dnc_locked" | "lost_race" }
   | { kind: "error" };
 
 /**
@@ -271,18 +285,21 @@ export async function demoteInterestedOnNo(
   try {
     const { data: current, error: readError } = await supabase
       .from("properties")
-      .select("status")
+      .select("status, is_dnc_locked")
       .eq("id", propertyId)
       .maybeSingle();
     if (readError) throw readError;
     if (!current) return { kind: "skipped", reason: "not_found" };
     if (current.status !== "interested") return { kind: "skipped", reason: "not_interested_status" };
+    // A DNC-locked row is read-only (properties_true_dnc_lock_guard); the update would raise.
+    if (current.is_dnc_locked !== false) return { kind: "skipped", reason: "dnc_locked" };
 
     const { data: moved, error: updateError } = await supabase
       .from("properties")
       .update({ status: "prospect", updated_at: new Date().toISOString() })
       .eq("id", propertyId)
       .eq("status", "interested")
+      .eq("is_dnc_locked", false)
       .select("id")
       .maybeSingle();
     if (updateError) throw updateError;

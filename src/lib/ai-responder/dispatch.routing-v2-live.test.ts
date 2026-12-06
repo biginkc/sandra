@@ -23,6 +23,7 @@ const h = vi.hoisted(() => ({
   promote: vi.fn(),
   demote: vi.fn(),
   prevOutbound: null as { body: string } | null | "error",
+  newerInbound: [] as Array<{ id: string; created_at: string }> | "error",
 }));
 vi.mock("@/lib/sms-classification/dispatch-bridge", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/sms-classification/dispatch-bridge")>()),
@@ -68,12 +69,17 @@ function fakeSupabase() {
     let previousOutbound = false;
     for (const m of ["select", "eq", "neq", "in", "is", "not", "or", "ilike", "gte", "lte", "order", "limit", "update", "insert", "upsert", "delete"]) c[m] = () => c;
     c.lt = () => { previousOutbound = true; return c; };
+    let newerQuery = false;
+    c.neq = () => { newerQuery = true; return c; };
     c.maybeSingle = async () => {
       if (table === "messages" && previousOutbound) return h.prevOutbound === "error" ? { data: null, error: { message: "boom" } } : { data: h.prevOutbound, error: null };
       return { data: rows[0] ?? null, error: null };
     };
     c.single = async () => ({ data: rows[0] ?? null, error: null });
-    c.then = (res: (v: unknown) => unknown) => res({ data: rows, error: null });
+    c.then = (res: (v: unknown) => unknown) => {
+      if (table === "messages" && newerQuery) return res(h.newerInbound === "error" ? { data: null, error: { message: "boom" } } : { data: h.newerInbound, error: null });
+      return res({ data: rows, error: null });
+    };
     return c;
   };
   const client = {
@@ -111,6 +117,7 @@ beforeEach(() => {
   h.promote.mockResolvedValue({ kind: "moved", from: "prospect" });
   h.demote.mockResolvedValue({ kind: "moved", from: "interested" });
   h.prevOutbound = null;
+  h.newerInbound = [];
   h.legacy.mockResolvedValue({ kind: "jev_no_action", askedHowNumberObtained: undefined });
   h.stop.mockResolvedValue({ kind: "human_review", reason: "flag_off" });
   h.phone.mockResolvedValue({ outcome: "flag_off" });
@@ -378,7 +385,7 @@ describe("routing v2 live dispatch hook", () => {
     });
 
     const NI = APPROVED_REPLY_TEXTS.not_interested;
-    it.each([`Liked “${NI.slice(0, 60)}…`, "Disliked “Would you consider an offer?”"])("does not promote a check-back Like or a Dislike: %s", async (body) => {
+    it.each([`Liked “${NI.slice(0, 60)}…`, "Disliked “synthetic other outbound text”"])("does not promote a check-back Like or a Dislike: %s", async (body) => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(yesEvidence("reaction+book_appointment"));
       expect(await runRoutingV2LiveStep(fakeSupabase().client, args(body))).toEqual({ outcome: "auto_closed", reason: "routing_v2:reaction+book_appointment" });
@@ -399,19 +406,76 @@ describe("routing v2 live dispatch hook", () => {
       h.prevOutbound = "error";
       expect(await runRoutingV2LiveStep(fakeSupabase().client, args("yes"))).toMatchObject({ outcome: "auto_closed" });
       expect(h.promote).not.toHaveBeenCalled();
-      h.prevOutbound = { body: "Would you consider an offer?" };
+      h.prevOutbound = { body: "synthetic other outbound text" };
       await runRoutingV2LiveStep(fakeSupabase().client, args("yes"));
       expect(h.promote).toHaveBeenCalledOnce();
     });
   });
 
   describe("a later no moves Interested back to Prospect", () => {
-    it.each(["not_interested_drip", "wrong_number_close"])("demotes on %s, independent of the transition", async (road) => {
+    const WRONG_NO = { road: "wrong_number_close", steps: [{ kind: "wrong_number_close" }] };
+    const after = (effect: { mock: { invocationCallOrder: number[] } }) =>
+      expect(effect.mock.invocationCallOrder[0]).toBeLessThan(h.demote.mock.invocationCallOrder[0]);
+    const call = (road: string) => [expect.anything(), { propertyId: PROPERTY, inboundMessageId: "in1", reason: `routing_v2:${road}` }];
+
+    it("demotes after an applied not_interested transition", async () => {
       h.flags = { ...ON, yes_interested: true };
-      h.evidence.mockResolvedValue(evidence({ road, steps: [] }));
-      h.transition.mockResolvedValue({ kind: "skipped", reason: "held" });
+      h.evidence.mockResolvedValue(evidence({ road: "not_interested_drip", steps: [] }));
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("no thanks"))).toMatchObject({ outcome: "auto_closed" });
+      expect(h.demote).toHaveBeenCalledExactlyOnceWith(...call("not_interested_drip"));
+      after(h.transition);
+    });
+
+    it.each(["applied", "replayed"])("demotes after a wrong-number phone action %s", async (outcome) => {
+      h.flags = { ...ON, yes_interested: true };
+      h.phone.mockResolvedValue({ outcome });
+      h.evidence.mockResolvedValue(evidence(WRONG_NO));
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("Nobody by that name here"))).toMatchObject({ outcome: "auto_closed" });
+      expect(h.demote).toHaveBeenCalledExactlyOnceWith(...call("wrong_number_close"));
+      after(h.phone);
+    });
+
+    it.each([["suppressed", "opted_out"], ["not_stop", "escalated"]])("demotes after a stop that was %s", async (kind, outcome) => {
+      h.flags = { ...ON, yes_interested: true };
+      h.stop.mockResolvedValue({ kind, reason: "x" });
+      h.evidence.mockResolvedValue(evidence({ road: "stop", steps: [] }));
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("stop texting"))).toMatchObject({ outcome });
+      expect(h.demote).toHaveBeenCalledExactlyOnceWith(...call("stop"));
+      after(h.stop);
+    });
+
+    it.each(["superseded", "suppressed", "apply_failed"])("does not demote on a wrong-number %s", async (outcome) => {
+      h.flags = { ...ON, yes_interested: true };
+      h.phone.mockResolvedValue({ outcome });
+      h.evidence.mockResolvedValue(evidence(WRONG_NO));
+      await runRoutingV2LiveStep(fakeSupabase().client, args("Nobody by that name here"));
+      expect(h.demote).not.toHaveBeenCalled();
+    });
+
+    it.each(["superseded", "held", "context_changed"])("does not demote when the not_interested transition is %s", async (reason) => {
+      h.flags = { ...ON, yes_interested: true };
+      h.transition.mockResolvedValue({ kind: "skipped", reason });
+      h.evidence.mockResolvedValue(evidence({ road: "not_interested_drip", steps: [] }));
       await runRoutingV2LiveStep(fakeSupabase().client, args("no thanks"));
-      expect(h.demote).toHaveBeenCalledExactlyOnceWith(expect.anything(), { propertyId: PROPERTY, inboundMessageId: "in1", reason: `routing_v2:${road}` });
+      expect(h.demote).not.toHaveBeenCalled();
+    });
+
+    it.each([[[{ id: "in2", created_at: "2026-10-30T12:05:00Z" }]], ["error"]])("does not demote when a newer inbound exists or the check fails (%j)", async (newer) => {
+      h.flags = { ...ON, yes_interested: true };
+      h.newerInbound = newer as typeof h.newerInbound;
+      h.evidence.mockResolvedValue(evidence({ road: "not_interested_drip", steps: [] }));
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("no thanks"))).toMatchObject({ outcome: "auto_closed" });
+      expect(h.demote).not.toHaveBeenCalled();
+    });
+
+    it("never demotes on a backfill replay", async () => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue(evidence({ road: "not_interested_drip", steps: [] }));
+      const a = args("no thanks") as { input: Record<string, unknown> };
+      a.input.routingV2Backfill = { mode: "apply" };
+      await runRoutingV2LiveStep(fakeSupabase().client, a as never);
+      expect(h.transition).toHaveBeenCalled();
+      expect(h.demote).not.toHaveBeenCalled();
     });
 
     it("does not demote when the flag is off or on another road", async () => {
