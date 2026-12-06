@@ -9238,37 +9238,37 @@ async function applyRoutingV2LiveEvidenceEffects(
     },
   }, runCtx);
   if (applied.kind === "applied") {
+    if (shouldPromoteYesToInterested(flags, input.propertyId, evidence)) {
+      // A yes moves the lead to Interested (Norma calls it); a named price only on a promoting
+      // stored price result (see isYesInterestedDecision). Runs after the transition has
+      // committed; never throws, so the reply/drip path is never failed by it.
+      // Owner decision 2026-12-06: a Like or a yes that answers our check-back text is not a
+      // yes; a Dislike is not a yes. The previous-outbound lookup fails closed.
+      // Inline on purpose (not after the response): awaited before completeClaim, a crash leaves
+      // the claim open and a redelivery redoes the promote, so a real yes is never lost. Cost: at
+      // most two indexed reads, only on yes roads; the seller's reply is delivered after the
+      // response either way.
+      let notAYes: NotAYesReason | "previous_outbound_unreadable" | null = inboundNotAYesReason(input.inboundBody);
+      if (!notAYes) {
+        const prev = await previousOutboundIsCheckBack(supabase, { propertyId: input.propertyId, inboundMessageId });
+        if (prev === "error") notAYes = "previous_outbound_unreadable";
+        else if (prev) notAYes = "check_back_answer";
+      }
+      const promoted: PromoteYesResult | { kind: "skipped"; reason: NotAYesReason | "previous_outbound_unreadable" } = notAYes
+        ? { kind: "skipped", reason: notAYes }
+        : await promoteYesToInterested(supabase, { propertyId: input.propertyId, inboundMessageId });
+      await trace(supabase, {
+        kind: "action",
+        name: "routing_v2_yes_interested",
+        result: promoted.kind === "moved" ? "applied" : "skipped",
+        detail: { engine: "routing_v2", road: evidence.road, ...promoted },
+      }, runCtx);
+    }
     await completeClaim(supabase, input.propertyId, { claimId: claim.claimId, outcome: "auto_closed" });
     // Deliver this property's queued reply now; the cron consumer is the backstop.
     runAfterResponse(async () => {
       await runRoutingV2OutboxReplies(supabase, { propertyId: input.propertyId, limit: 5 });
     });
-    if (shouldPromoteYesToInterested(flags, input.propertyId, evidence)) {
-      // Status-only work runs after the response (after the claim is completed and the reply
-      // delivery is scheduled), so it never delays the reply path.
-      runAfterResponse(async () => {
-        // A yes moves the lead to Interested (Norma calls it); a named price only on a promoting
-        // stored price result (see isYesInterestedDecision). Runs after the transition has
-        // committed; never throws, so the reply/drip path is never failed by it.
-        // Owner decision 2026-12-06: a Like or a yes that answers our check-back text is not a
-        // yes; a Dislike is not a yes. The previous-outbound lookup fails closed.
-        let notAYes: NotAYesReason | "previous_outbound_unreadable" | null = inboundNotAYesReason(input.inboundBody);
-        if (!notAYes) {
-          const prev = await previousOutboundIsCheckBack(supabase, { propertyId: input.propertyId, inboundMessageId });
-          if (prev === "error") notAYes = "previous_outbound_unreadable";
-          else if (prev) notAYes = "check_back_answer";
-        }
-        const promoted: PromoteYesResult | { kind: "skipped"; reason: NotAYesReason | "previous_outbound_unreadable" } = notAYes
-          ? { kind: "skipped", reason: notAYes }
-          : await promoteYesToInterested(supabase, { propertyId: input.propertyId, inboundMessageId });
-        await trace(supabase, {
-          kind: "action",
-          name: "routing_v2_yes_interested",
-          result: promoted.kind === "moved" ? "applied" : "skipped",
-          detail: { engine: "routing_v2", road: evidence.road, ...promoted },
-        }, runCtx);
-      });
-    }
     return { outcome: "auto_closed", reason: `routing_v2:${evidence.road}` };
   }
   if (applied.reason === "superseded") {

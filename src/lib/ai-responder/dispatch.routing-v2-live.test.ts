@@ -418,13 +418,12 @@ describe("routing v2 live dispatch hook", () => {
       expect(h.promote).not.toHaveBeenCalled();
     });
 
-    it("the promote and its lookups wait for the response", async () => {
+    it("the promote is inline (claim-retry durability): done before the run returns, before after-response tasks", async () => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(yesEvidence("book_appointment"));
       expect(await runRoutingV2LiveStep(fakeSupabase().client, args("yes"))).toMatchObject({ outcome: "auto_closed" });
-      expect(h.promote).not.toHaveBeenCalled();
-      await drainAfter();
       expect(h.promote).toHaveBeenCalledOnce();
+      expect(h.afterTasks.length).toBeGreaterThan(0);
     });
 
     it("fails closed when the previous outbound cannot be read; promotes after another outbound", async () => {
