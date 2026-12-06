@@ -253,7 +253,7 @@ function fakeMessages(opts: { inbound?: { created_at: string } | null; prev?: { 
       const ops: Array<[string, unknown]> = [];
       calls.push(ops);
       const c: Record<string, unknown> = {};
-      for (const m of ["select", "eq", "lt", "order", "limit"]) c[m] = (...a: unknown[]) => { ops.push([m, a]); return c; };
+      for (const m of ["select", "eq", "not", "lt", "order", "limit"]) c[m] = (...a: unknown[]) => { ops.push([m, a]); return c; };
       c.maybeSingle = async () => {
         const isInbound = calls.length === 1;
         if (isInbound) return opts.inboundError ? { data: null, error: { message: "boom" } } : { data: opts.inbound === undefined ? { created_at: "2026-12-01T00:00:00Z" } : opts.inbound, error: null };
@@ -273,7 +273,7 @@ describe("previousOutboundIsCheckBack", () => {
     expect(await previousOutboundIsCheckBack(client, { propertyId: PROPERTY, inboundMessageId: "in1" })).toBe(true);
     expect(calls[1]).toEqual(expect.arrayContaining([
       ["eq", ["property_id", PROPERTY]], ["eq", ["channel", "sms"]], ["eq", ["direction", "outbound"]],
-      ["lt", ["created_at", "2026-12-01T00:00:00Z"]], ["order", ["created_at", { ascending: false }]], ["limit", [1]],
+      ["not", ["sent_at", "is", null]], ["lt", ["created_at", "2026-12-01T00:00:00Z"]], ["order", ["created_at", { ascending: false }]], ["limit", [1]],
     ]));
   });
 

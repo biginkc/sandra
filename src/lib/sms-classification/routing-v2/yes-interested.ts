@@ -231,6 +231,8 @@ export async function previousOutboundIsCheckBack(
       .eq("property_id", args.propertyId)
       .eq("channel", "sms")
       .eq("direction", "outbound")
+      // Only a text that actually went out (a failed send has no sent_at).
+      .not("sent_at", "is", null)
       .lt("created_at", inbound.created_at)
       .order("created_at", { ascending: false })
       .limit(1)
