@@ -24,6 +24,12 @@ const h = vi.hoisted(() => ({
   demote: vi.fn(),
   prevOutbound: null as { body: string } | null | "error",
   newerInbound: [] as Array<{ id: string; created_at: string }> | "error",
+  afterTasks: [] as Array<() => unknown>,
+}));
+// after(): capture the after-response tasks so tests can prove status work waits for the response.
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/server")>()),
+  after: (task: () => unknown) => { h.afterTasks.push(task); },
 }));
 vi.mock("@/lib/sms-classification/dispatch-bridge", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/sms-classification/dispatch-bridge")>()),
@@ -93,6 +99,17 @@ function fakeSupabase() {
   return { client: client as never, rpcCalls };
 }
 
+async function drainAfter() {
+  while (h.afterTasks.length) await h.afterTasks.shift()!();
+}
+
+/** Run one dispatch, then the after-response tasks (status work runs there). */
+async function runAndDrain(...p: Parameters<typeof runRoutingV2LiveStep>) {
+  const out = await runRoutingV2LiveStep(...p);
+  await drainAfter();
+  return out;
+}
+
 function args(body = "Who is this?", property = PROPERTY) {
   return {
     input: { propertyId: property, contactId: "c1", conversationId: "conv1", inboundMessageId: "in1", inboundBody: body, inboundFromPhone: "+18165550100" },
@@ -118,6 +135,7 @@ beforeEach(() => {
   h.demote.mockResolvedValue({ kind: "moved", from: "interested" });
   h.prevOutbound = null;
   h.newerInbound = [];
+  h.afterTasks = [];
   h.legacy.mockResolvedValue({ kind: "jev_no_action", askedHowNumberObtained: undefined });
   h.stop.mockResolvedValue({ kind: "human_review", reason: "flag_off" });
   h.phone.mockResolvedValue({ outcome: "flag_off" });
@@ -290,7 +308,7 @@ describe("routing v2 live dispatch hook", () => {
     it.each(YES_ROADS)("promotes on %s after the transition applied", async (road) => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(yesEvidence(road));
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("yes"))).toEqual({ outcome: "auto_closed", reason: `routing_v2:${road}` });
+      expect(await runAndDrain(fakeSupabase().client, args("yes"))).toEqual({ outcome: "auto_closed", reason: `routing_v2:${road}` });
       expect(h.promote).toHaveBeenCalledExactlyOnceWith(expect.anything(), { propertyId: PROPERTY, inboundMessageId: "in1" });
       expect(h.transition.mock.invocationCallOrder[0]).toBeLessThan(h.promote.mock.invocationCallOrder[0]);
     });
@@ -298,14 +316,14 @@ describe("routing v2 live dispatch hook", () => {
     it.each([null, "price_check", "ALERT_reason_to_sell", "book_appointment"])("promotes a yes to the repairs follow-up when the seller's own road was %s", async (jevRoad) => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: jevRoad });
-      await runRoutingV2LiveStep(fakeSupabase().client, args("it needs a roof"));
+      await runAndDrain(fakeSupabase().client, args("it needs a roof"));
       expect(h.promote).toHaveBeenCalledExactlyOnceWith(expect.anything(), { propertyId: PROPERTY, inboundMessageId: "in1" });
     });
 
     it.each(["not_interested_drip", "maybe_later_drip", "listed_drip"])("does not promote a repairs follow-up yes that overrode the seller's own %s", async (jevRoad) => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: jevRoad });
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("No thanks, not interested. It needs a new roof anyway."))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
+      expect(await runAndDrain(fakeSupabase().client, args("No thanks, not interested. It needs a new roof anyway."))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
       expect(h.transition).toHaveBeenCalled();
       expect(h.promote).not.toHaveBeenCalled();
     });
@@ -313,28 +331,28 @@ describe("routing v2 live dispatch hook", () => {
     it.each([{ not_interested: 0.95 }, {}, null])("does not promote a repairs follow-up yes on a price_check main road when the same reply declined or the score is unknown (%j)", async (probabilities) => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: "price_check", probabilities });
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("No thanks, not interested. I said 178k; it needs a roof anyway."))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
+      expect(await runAndDrain(fakeSupabase().client, args("No thanks, not interested. I said 178k; it needs a roof anyway."))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
       expect(h.promote).not.toHaveBeenCalled();
     });
 
     it("does not promote a repairs follow-up yes when the second opinion's final road was a no", async () => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: null, haiku: { final_road: "not_interested_drip", final_by: "haiku", hold: false, alert: null, failure_reason: null } });
-      await runRoutingV2LiveStep(fakeSupabase().client, args("no thanks, needs a roof"));
+      await runAndDrain(fakeSupabase().client, args("no thanks, needs a roof"));
       expect(h.promote).not.toHaveBeenCalled();
     });
 
     it("promotes a repairs follow-up yes when Jev had no road and the second opinion was unsure", async () => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue({ ...yesEvidence("price_check", "follow_up_yes"), jev_road: null, haiku: { final_road: "ALERT_haiku_unsure", final_by: "haiku_unsure", hold: false, alert: null, failure_reason: null } });
-      await runRoutingV2LiveStep(fakeSupabase().client, args("needs a roof"));
+      await runAndDrain(fakeSupabase().client, args("needs a roof"));
       expect(h.promote).toHaveBeenCalledOnce();
     });
 
     it.each(["too_high", "no_single_amount", "no_value", "flag_off", "no_repairs", "other", "unavailable", null])("does not promote a named price when the stored price result is %s", async (outcome) => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(yesEvidence("price_check", outcome));
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("178k"))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
+      expect(await runAndDrain(fakeSupabase().client, args("178k"))).toEqual({ outcome: "auto_closed", reason: "routing_v2:price_check" });
       expect(h.transition).toHaveBeenCalled();
       expect(h.promote).not.toHaveBeenCalled();
     });
@@ -344,26 +362,26 @@ describe("routing v2 live dispatch hook", () => {
       const row = yesEvidence("price_check") as Record<string, unknown>;
       delete row.price_outcome;
       h.evidence.mockResolvedValue(row);
-      await runRoutingV2LiveStep(fakeSupabase().client, args("178k"));
+      await runAndDrain(fakeSupabase().client, args("178k"));
       expect(h.promote).not.toHaveBeenCalled();
     });
 
     it("does not promote on a non-yes road", async () => {
       h.flags = { ...ON, yes_interested: true };
-      await runRoutingV2LiveStep(fakeSupabase().client, args());
+      await runAndDrain(fakeSupabase().client, args());
       expect(h.promote).not.toHaveBeenCalled();
     });
 
     it("does not promote when the flag is off", async () => {
       h.evidence.mockResolvedValue(yesEvidence("book_appointment"));
-      await runRoutingV2LiveStep(fakeSupabase().client, args("yes"));
+      await runAndDrain(fakeSupabase().client, args("yes"));
       expect(h.promote).not.toHaveBeenCalled();
     });
 
     it("does not promote when questions_live is off", async () => {
       h.flags = { ...ON, questions_live: false, yes_interested: true };
       h.evidence.mockResolvedValue(yesEvidence("book_appointment"));
-      await runRoutingV2LiveStep(fakeSupabase().client, args("yes"));
+      await runAndDrain(fakeSupabase().client, args("yes"));
       expect(h.promote).not.toHaveBeenCalled();
     });
 
@@ -371,7 +389,7 @@ describe("routing v2 live dispatch hook", () => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(yesEvidence("book_appointment"));
       h.transition.mockResolvedValue({ kind: "skipped", reason });
-      await runRoutingV2LiveStep(fakeSupabase().client, args("yes"));
+      await runAndDrain(fakeSupabase().client, args("yes"));
       expect(h.promote).not.toHaveBeenCalled();
     });
 
@@ -379,8 +397,8 @@ describe("routing v2 live dispatch hook", () => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(yesEvidence("price_check"));
       h.promote.mockResolvedValueOnce({ kind: "error" }).mockResolvedValueOnce({ kind: "skipped", reason: "not_promotable" });
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("150k"))).toMatchObject({ outcome: "auto_closed" });
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("150k"))).toMatchObject({ outcome: "auto_closed" });
+      expect(await runAndDrain(fakeSupabase().client, args("150k"))).toMatchObject({ outcome: "auto_closed" });
+      expect(await runAndDrain(fakeSupabase().client, args("150k"))).toMatchObject({ outcome: "auto_closed" });
       expect(h.promote).toHaveBeenCalledTimes(2);
     });
 
@@ -388,7 +406,7 @@ describe("routing v2 live dispatch hook", () => {
     it.each([`Liked “${NI.slice(0, 60)}…`, "Disliked “synthetic other outbound text”"])("does not promote a check-back Like or a Dislike: %s", async (body) => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(yesEvidence("reaction+book_appointment"));
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args(body))).toEqual({ outcome: "auto_closed", reason: "routing_v2:reaction+book_appointment" });
+      expect(await runAndDrain(fakeSupabase().client, args(body))).toEqual({ outcome: "auto_closed", reason: "routing_v2:reaction+book_appointment" });
       expect(h.promote).not.toHaveBeenCalled();
     });
 
@@ -396,18 +414,27 @@ describe("routing v2 live dispatch hook", () => {
       h.flags = { ...ON, yes_interested: true };
       h.prevOutbound = { body };
       h.evidence.mockResolvedValue(yesEvidence("ALERT_call_me"));
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("Sure"))).toMatchObject({ outcome: "auto_closed" });
+      expect(await runAndDrain(fakeSupabase().client, args("Sure"))).toMatchObject({ outcome: "auto_closed" });
       expect(h.promote).not.toHaveBeenCalled();
+    });
+
+    it("the promote and its lookups wait for the response", async () => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue(yesEvidence("book_appointment"));
+      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("yes"))).toMatchObject({ outcome: "auto_closed" });
+      expect(h.promote).not.toHaveBeenCalled();
+      await drainAfter();
+      expect(h.promote).toHaveBeenCalledOnce();
     });
 
     it("fails closed when the previous outbound cannot be read; promotes after another outbound", async () => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(yesEvidence("book_appointment"));
       h.prevOutbound = "error";
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("yes"))).toMatchObject({ outcome: "auto_closed" });
+      expect(await runAndDrain(fakeSupabase().client, args("yes"))).toMatchObject({ outcome: "auto_closed" });
       expect(h.promote).not.toHaveBeenCalled();
       h.prevOutbound = { body: "synthetic other outbound text" };
-      await runRoutingV2LiveStep(fakeSupabase().client, args("yes"));
+      await runAndDrain(fakeSupabase().client, args("yes"));
       expect(h.promote).toHaveBeenCalledOnce();
     });
   });
@@ -421,7 +448,7 @@ describe("routing v2 live dispatch hook", () => {
     it("demotes after an applied not_interested transition", async () => {
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(evidence({ road: "not_interested_drip", steps: [] }));
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("no thanks"))).toMatchObject({ outcome: "auto_closed" });
+      expect(await runAndDrain(fakeSupabase().client, args("no thanks"))).toMatchObject({ outcome: "auto_closed" });
       expect(h.demote).toHaveBeenCalledExactlyOnceWith(...call("not_interested_drip"));
       after(h.transition);
     });
@@ -430,7 +457,7 @@ describe("routing v2 live dispatch hook", () => {
       h.flags = { ...ON, yes_interested: true };
       h.phone.mockResolvedValue({ outcome });
       h.evidence.mockResolvedValue(evidence(WRONG_NO));
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("Nobody by that name here"))).toMatchObject({ outcome: "auto_closed" });
+      expect(await runAndDrain(fakeSupabase().client, args("Nobody by that name here"))).toMatchObject({ outcome: "auto_closed" });
       expect(h.demote).toHaveBeenCalledExactlyOnceWith(...call("wrong_number_close"));
       after(h.phone);
     });
@@ -439,7 +466,7 @@ describe("routing v2 live dispatch hook", () => {
       h.flags = { ...ON, yes_interested: true };
       h.stop.mockResolvedValue({ kind, reason: "x" });
       h.evidence.mockResolvedValue(evidence({ road: "stop", steps: [] }));
-      expect(await runRoutingV2LiveStep(fakeSupabase().client, args("stop texting"))).toMatchObject({ outcome });
+      expect(await runAndDrain(fakeSupabase().client, args("stop texting"))).toMatchObject({ outcome });
       expect(h.demote).toHaveBeenCalledExactlyOnceWith(...call("stop"));
       after(h.stop);
     });
@@ -448,7 +475,7 @@ describe("routing v2 live dispatch hook", () => {
       h.flags = { ...ON, yes_interested: true };
       h.phone.mockResolvedValue({ outcome });
       h.evidence.mockResolvedValue(evidence(WRONG_NO));
-      await runRoutingV2LiveStep(fakeSupabase().client, args("Nobody by that name here"));
+      await runAndDrain(fakeSupabase().client, args("Nobody by that name here"));
       expect(h.demote).not.toHaveBeenCalled();
     });
 
@@ -456,7 +483,7 @@ describe("routing v2 live dispatch hook", () => {
       h.flags = { ...ON, yes_interested: true };
       h.transition.mockResolvedValue({ kind: "skipped", reason });
       h.evidence.mockResolvedValue(evidence({ road: "not_interested_drip", steps: [] }));
-      await runRoutingV2LiveStep(fakeSupabase().client, args("no thanks"));
+      await runAndDrain(fakeSupabase().client, args("no thanks"));
       expect(h.demote).not.toHaveBeenCalled();
     });
 
@@ -464,8 +491,17 @@ describe("routing v2 live dispatch hook", () => {
       h.flags = { ...ON, yes_interested: true };
       h.newerInbound = newer as typeof h.newerInbound;
       h.evidence.mockResolvedValue(evidence({ road: "not_interested_drip", steps: [] }));
+      expect(await runAndDrain(fakeSupabase().client, args("no thanks"))).toMatchObject({ outcome: "auto_closed" });
+      expect(h.demote).not.toHaveBeenCalled();
+    });
+
+    it("status work waits for the response: nothing moves until the after-response tasks run", async () => {
+      h.flags = { ...ON, yes_interested: true };
+      h.evidence.mockResolvedValue(evidence({ road: "not_interested_drip", steps: [] }));
       expect(await runRoutingV2LiveStep(fakeSupabase().client, args("no thanks"))).toMatchObject({ outcome: "auto_closed" });
       expect(h.demote).not.toHaveBeenCalled();
+      await drainAfter();
+      expect(h.demote).toHaveBeenCalledOnce();
     });
 
     it("never demotes on a backfill replay", async () => {
@@ -473,17 +509,17 @@ describe("routing v2 live dispatch hook", () => {
       h.evidence.mockResolvedValue(evidence({ road: "not_interested_drip", steps: [] }));
       const a = args("no thanks") as { input: Record<string, unknown> };
       a.input.routingV2Backfill = { mode: "apply" };
-      await runRoutingV2LiveStep(fakeSupabase().client, a as never);
+      await runAndDrain(fakeSupabase().client, a as never);
       expect(h.transition).toHaveBeenCalled();
       expect(h.demote).not.toHaveBeenCalled();
     });
 
     it("does not demote when the flag is off or on another road", async () => {
       h.evidence.mockResolvedValue(evidence({ road: "not_interested_drip", steps: [] }));
-      await runRoutingV2LiveStep(fakeSupabase().client, args("no thanks"));
+      await runAndDrain(fakeSupabase().client, args("no thanks"));
       h.flags = { ...ON, yes_interested: true };
       h.evidence.mockResolvedValue(evidence(WHO));
-      await runRoutingV2LiveStep(fakeSupabase().client, args());
+      await runAndDrain(fakeSupabase().client, args());
       expect(h.demote).not.toHaveBeenCalled();
     });
   });

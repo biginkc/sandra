@@ -232,15 +232,39 @@ export async function previousOutboundIsCheckBack(
       .eq("channel", "sms")
       .eq("direction", "outbound")
       // Only a text that actually went out (a failed send has no sent_at).
+      // Ordered by send time: queued texts are created before delivery, so creation order is
+      // not send order. The inbound row's only arrival time is created_at (no received column).
       .not("sent_at", "is", null)
-      .lt("created_at", inbound.created_at)
-      .order("created_at", { ascending: false })
+      .lt("sent_at", inbound.created_at)
+      .order("sent_at", { ascending: false })
       .limit(1)
       .maybeSingle();
     if (prevError) throw prevError;
     return isCheckBackText(prev?.body);
   } catch (e) {
     reportError(e, { tags: { surface: "routing_v2_yes_interested" }, extra: { ...args, step: "previous_outbound" } });
+    return "error";
+  }
+}
+
+/**
+ * Is there a newer SMS inbound on the property than this one? "error" when it cannot be told
+ * (callers treat it as "yes": fail closed). Shared by the v2 dispatch and the keyword exits.
+ */
+export async function newerInboundExists(
+  supabase: SupabaseClient<Database>,
+  propertyId: string,
+  inboundMessageId: string,
+): Promise<"yes" | "no" | "error"> {
+  try {
+    const { data: me, error } = await supabase.from("messages").select("created_at").eq("id", inboundMessageId).maybeSingle();
+    if (error || !me) return "error";
+    const { data: newer, error: newerError } = await supabase.from("messages").select("id, created_at")
+      .eq("property_id", propertyId).eq("direction", "inbound").eq("channel", "sms").gte("created_at", me.created_at)
+      .neq("id", inboundMessageId).limit(20);
+    if (newerError) return "error";
+    return (newer ?? []).some((m) => m.created_at > me.created_at || m.id > inboundMessageId) ? "yes" : "no";
+  } catch {
     return "error";
   }
 }

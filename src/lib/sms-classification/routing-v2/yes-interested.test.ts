@@ -8,7 +8,7 @@ import { ALL_OFF, parseRoutingV2Flags, type RoutingV2Flags } from "./flags";
 import type { StoredLiveEvidence } from "./live-dispatch";
 import { APPROVED_REPLY_TEXTS } from "@/lib/ai-responder/approved-reply-texts";
 
-import { demoteInterestedOnNo, noFromInterestedOutcomeDemotes, inboundNotAYesReason, isCheckBackReaction, isCheckBackText, isNoFromInterestedRoad, previousOutboundIsCheckBack, isYesInterestedDecision, isYesInterestedRoad, promoteYesToInterested, shouldPromoteYesToInterested, storedMainRoad, storedSaidNotInterested } from "./yes-interested";
+import { demoteInterestedOnNo, newerInboundExists, noFromInterestedOutcomeDemotes, inboundNotAYesReason, isCheckBackReaction, isCheckBackText, isNoFromInterestedRoad, previousOutboundIsCheckBack, isYesInterestedDecision, isYesInterestedRoad, promoteYesToInterested, shouldPromoteYesToInterested, storedMainRoad, storedSaidNotInterested } from "./yes-interested";
 
 const PROPERTY = "11111111-1111-4111-8111-111111111111";
 const YES = ["book_appointment", "reaction+book_appointment", "driving_reply+book_appointment", "ALERT_call_me", "price_check", "ALERT_reason_to_sell"];
@@ -273,7 +273,7 @@ describe("previousOutboundIsCheckBack", () => {
     expect(await previousOutboundIsCheckBack(client, { propertyId: PROPERTY, inboundMessageId: "in1" })).toBe(true);
     expect(calls[1]).toEqual(expect.arrayContaining([
       ["eq", ["property_id", PROPERTY]], ["eq", ["channel", "sms"]], ["eq", ["direction", "outbound"]],
-      ["not", ["sent_at", "is", null]], ["lt", ["created_at", "2026-12-01T00:00:00Z"]], ["order", ["created_at", { ascending: false }]], ["limit", [1]],
+      ["not", ["sent_at", "is", null]], ["lt", ["sent_at", "2026-12-01T00:00:00Z"]], ["order", ["sent_at", { ascending: false }]], ["limit", [1]],
     ]));
   });
 
@@ -352,4 +352,26 @@ describe("demoteInterestedOnNo", () => {
     expect(await run(fake({ status: "interested", is_dnc_locked: false }).client)).toEqual({ kind: "error" });
     expect(h.reportError).toHaveBeenCalledTimes(2);
   });
+});
+
+describe("newerInboundExists (shared fail-closed freshness check)", () => {
+  function db(opts: { me?: { created_at: string } | null; meError?: boolean; newer?: Array<{ id: string; created_at: string }>; newerError?: boolean }) {
+    let n = 0;
+    return {
+      from: () => {
+        n += 1;
+        const first = n === 1;
+        const c: Record<string, unknown> = {};
+        for (const m of ["select", "eq", "gte", "neq", "limit"]) c[m] = () => c;
+        c.maybeSingle = async () => (opts.meError ? { data: null, error: { message: "boom" } } : { data: opts.me === undefined ? { created_at: "2026-12-01T00:00:00Z" } : opts.me, error: null });
+        c.then = (res: (v: unknown) => unknown) => res(first ? null : opts.newerError ? { data: null, error: { message: "boom" } } : { data: opts.newer ?? [], error: null });
+        return c;
+      },
+    } as never;
+  }
+  it("no newer inbound = no", async () => expect(await newerInboundExists(db({}), PROPERTY, "in1")).toBe("no"));
+  it("a later inbound = yes", async () =>
+    expect(await newerInboundExists(db({ newer: [{ id: "in2", created_at: "2026-12-01T00:01:00Z" }] }), PROPERTY, "in1")).toBe("yes"));
+  it.each([{ meError: true }, { me: null }, { newerError: true }])("unknown = error (%j)", async (o) =>
+    expect(await newerInboundExists(db(o), PROPERTY, "in1")).toBe("error"));
 });

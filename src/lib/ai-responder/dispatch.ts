@@ -156,7 +156,7 @@ import {
   type StoredLiveEvidence,
 } from "@/lib/sms-classification/routing-v2/live-dispatch";
 import { applyStoredV2Transition } from "@/lib/sms-classification/routing-v2/live-transition";
-import { demoteInterestedOnNo, inboundNotAYesReason, noFromInterestedOutcomeDemotes, type DemoteNoResult, previousOutboundIsCheckBack, promoteYesToInterested, shouldPromoteYesToInterested, type NotAYesReason, type PromoteYesResult } from "@/lib/sms-classification/routing-v2/yes-interested";
+import { demoteInterestedOnNo, inboundNotAYesReason, newerInboundExists, noFromInterestedOutcomeDemotes, type DemoteNoResult, previousOutboundIsCheckBack, promoteYesToInterested, shouldPromoteYesToInterested, type NotAYesReason, type PromoteYesResult } from "@/lib/sms-classification/routing-v2/yes-interested";
 import { deliverV2Outbox, type V2OutboxIntent, type V2OutboxResult } from "@/lib/sms-classification/routing-v2/outbox";
 import { resolveV2Reply } from "@/lib/sms-classification/routing-v2/reply-template";
 import type { V2AnyReplyKey } from "@/lib/sms-classification/routing-v2/reply-texts";
@@ -9039,13 +9039,7 @@ async function backfillHoldIsFor(supabase: SupabaseClient<Database>, propertyId:
 
 /** A newer inbound SMS on the property than this one ("yes" / "no" / "error" = treat as newer). */
 async function backfillNewerInboundExists(supabase: SupabaseClient<Database>, propertyId: string, inboundMessageId: string): Promise<"yes" | "no" | "error"> {
-  const { data: me, error } = await supabase.from("messages").select("created_at").eq("id", inboundMessageId).maybeSingle();
-  if (error || !me) return "error";
-  const { data: newer, error: newerError } = await supabase.from("messages").select("id, created_at")
-    .eq("property_id", propertyId).eq("direction", "inbound").eq("channel", "sms").gte("created_at", me.created_at)
-    .neq("id", inboundMessageId).limit(20);
-  if (newerError) return "error";
-  return (newer ?? []).some((m) => m.created_at > me.created_at || m.id > inboundMessageId) ? "yes" : "no";
+  return newerInboundExists(supabase, propertyId, inboundMessageId);
 }
 
 /**
@@ -9132,7 +9126,11 @@ async function applyRoutingV2LiveEvidence(
   evidence: StoredLiveEvidence,
 ): Promise<AiDispatchOutcome | AiRetryOutcome> {
   const outcome = await applyRoutingV2LiveEvidenceEffects(supabase, a, flags, evidence);
-  await demoteInterestedAfterNo(supabase, a, flags, evidence, outcome);
+  // Status-only work: after the response, so it never delays the reply path (the effects above
+  // have committed by now). demoteInterestedAfterNo never throws.
+  if (!a.input.routingV2Backfill && noFromInterestedOutcomeDemotes(evidence.road, outcome)) {
+    runAfterResponse(() => demoteInterestedAfterNo(supabase, a, flags, evidence, outcome));
+  }
   return outcome;
 }
 
@@ -9240,33 +9238,37 @@ async function applyRoutingV2LiveEvidenceEffects(
     },
   }, runCtx);
   if (applied.kind === "applied") {
-    if (shouldPromoteYesToInterested(flags, input.propertyId, evidence)) {
-      // A yes moves the lead to Interested (Norma calls it); a named price only on a promoting
-      // stored price result (see isYesInterestedDecision). Runs after the transition has
-      // committed; never throws, so the reply/drip path is never failed by it.
-      // Owner decision 2026-12-06: a Like or a yes that answers our check-back text is not a
-      // yes; a Dislike is not a yes. The previous-outbound lookup fails closed.
-      let notAYes: NotAYesReason | "previous_outbound_unreadable" | null = inboundNotAYesReason(input.inboundBody);
-      if (!notAYes) {
-        const prev = await previousOutboundIsCheckBack(supabase, { propertyId: input.propertyId, inboundMessageId });
-        if (prev === "error") notAYes = "previous_outbound_unreadable";
-        else if (prev) notAYes = "check_back_answer";
-      }
-      const promoted: PromoteYesResult | { kind: "skipped"; reason: NotAYesReason | "previous_outbound_unreadable" } = notAYes
-        ? { kind: "skipped", reason: notAYes }
-        : await promoteYesToInterested(supabase, { propertyId: input.propertyId, inboundMessageId });
-      await trace(supabase, {
-        kind: "action",
-        name: "routing_v2_yes_interested",
-        result: promoted.kind === "moved" ? "applied" : "skipped",
-        detail: { engine: "routing_v2", road: evidence.road, ...promoted },
-      }, runCtx);
-    }
     await completeClaim(supabase, input.propertyId, { claimId: claim.claimId, outcome: "auto_closed" });
     // Deliver this property's queued reply now; the cron consumer is the backstop.
     runAfterResponse(async () => {
       await runRoutingV2OutboxReplies(supabase, { propertyId: input.propertyId, limit: 5 });
     });
+    if (shouldPromoteYesToInterested(flags, input.propertyId, evidence)) {
+      // Status-only work runs after the response (after the claim is completed and the reply
+      // delivery is scheduled), so it never delays the reply path.
+      runAfterResponse(async () => {
+        // A yes moves the lead to Interested (Norma calls it); a named price only on a promoting
+        // stored price result (see isYesInterestedDecision). Runs after the transition has
+        // committed; never throws, so the reply/drip path is never failed by it.
+        // Owner decision 2026-12-06: a Like or a yes that answers our check-back text is not a
+        // yes; a Dislike is not a yes. The previous-outbound lookup fails closed.
+        let notAYes: NotAYesReason | "previous_outbound_unreadable" | null = inboundNotAYesReason(input.inboundBody);
+        if (!notAYes) {
+          const prev = await previousOutboundIsCheckBack(supabase, { propertyId: input.propertyId, inboundMessageId });
+          if (prev === "error") notAYes = "previous_outbound_unreadable";
+          else if (prev) notAYes = "check_back_answer";
+        }
+        const promoted: PromoteYesResult | { kind: "skipped"; reason: NotAYesReason | "previous_outbound_unreadable" } = notAYes
+          ? { kind: "skipped", reason: notAYes }
+          : await promoteYesToInterested(supabase, { propertyId: input.propertyId, inboundMessageId });
+        await trace(supabase, {
+          kind: "action",
+          name: "routing_v2_yes_interested",
+          result: promoted.kind === "moved" ? "applied" : "skipped",
+          detail: { engine: "routing_v2", road: evidence.road, ...promoted },
+        }, runCtx);
+      });
+    }
     return { outcome: "auto_closed", reason: `routing_v2:${evidence.road}` };
   }
   if (applied.reason === "superseded") {

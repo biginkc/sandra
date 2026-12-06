@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ALL_OFF, type RoutingV2Flags } from "@/lib/sms-classification/routing-v2/flags";
 
-const h = vi.hoisted(() => ({ flags: vi.fn(), demote: vi.fn(), reportError: vi.fn() }));
+const h = vi.hoisted(() => ({ flags: vi.fn(), demote: vi.fn(), newer: vi.fn(), reportError: vi.fn() }));
 vi.mock("@/lib/sms-classification/routing-v2/flags", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/sms-classification/routing-v2/flags")>()),
   readRoutingV2FlagsResult: h.flags,
@@ -10,6 +10,7 @@ vi.mock("@/lib/sms-classification/routing-v2/flags", async (importOriginal) => (
 vi.mock("@/lib/sms-classification/routing-v2/yes-interested", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/sms-classification/routing-v2/yes-interested")>()),
   demoteInterestedOnNo: h.demote,
+  newerInboundExists: h.newer,
 }));
 vi.mock("@/lib/errors/report", () => ({ reportError: h.reportError }));
 
@@ -20,7 +21,8 @@ const ON: RoutingV2Flags = { ...ALL_OFF, questions_live: true, yes_interested: t
 const input = { orgId: "org1", propertyId: PROPERTY, inboundMessageId: "in1", reason: "stop_keyword" };
 
 beforeEach(() => {
-  for (const f of [h.flags, h.demote, h.reportError]) f.mockReset();
+  for (const f of [h.flags, h.demote, h.newer, h.reportError]) f.mockReset();
+  h.newer.mockResolvedValue("no");
   h.flags.mockResolvedValue({ ok: true, flags: ON });
   h.demote.mockResolvedValue({ kind: "moved", from: "interested" });
 });
@@ -45,6 +47,13 @@ describe("keyword exits: a later no moves Interested back to Prospect", () => {
   ])("does nothing when %s", async (_label, flags) => {
     h.flags.mockResolvedValue(flags);
     await demoteInterestedAfterKeywordExit({} as never, input);
+    expect(h.demote).not.toHaveBeenCalled();
+  });
+
+  it.each(["yes", "error"])("skips when the newer-inbound check is %s (fail closed)", async (newer) => {
+    h.newer.mockResolvedValue(newer);
+    await demoteInterestedAfterKeywordExit({} as never, input);
+    expect(h.newer).toHaveBeenCalledWith(expect.anything(), PROPERTY, "in1");
     expect(h.demote).not.toHaveBeenCalled();
   });
 
