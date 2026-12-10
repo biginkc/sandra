@@ -1,0 +1,484 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import { Client } from "pg";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+
+import { requireLoopbackPostgresUrl } from "@/lib/testing/loopback-postgres-url";
+
+/**
+ * "Make main number" (migration 20261209120000). Local-only, real Postgres. The rollback runs first, then the
+ * migration is applied, so both files are exercised. Every test runs in one rolled-back transaction with its
+ * own org. Phone numbers are obviously fake (+1816555xxxx).
+ */
+const url = requireLoopbackPostgresUrl(process.env.TEST_SUPABASE_DB_URL ?? "");
+const read = (rel: string) => readFileSync(path.join(__dirname, rel), "utf8");
+const MIGRATION = read("20261209120000_contact_main_phone.sql");
+const ROLLBACK = read("../rollbacks/20261209120000_contact_main_phone.sql");
+
+const A = "+18165550101";
+const B = "+18165550102";
+const C = "+18165550103";
+const D = "+18165550104";
+
+let db: Client;
+let org = "";
+let actor = "";
+let outsider = "";
+
+type Phones = [string | null, string | null, string | null];
+type Types = [string, string, string];
+
+async function setRole(role: "authenticated" | "service_role") {
+  await db.query(`set local role ${role}`);
+  await db.query("select set_config('request.jwt.claim.role',$1,true)", [role]);
+  await db.query("select set_config('request.jwt.claim.sub',$1,true)", [actor]);
+}
+
+async function newContact(phones: Phones, types?: Types, extra: { dnc?: boolean; orgId?: string } = {}) {
+  const id = randomUUID();
+  const t: Types = types ?? ["mobile", "mobile", "mobile"];
+  await db.query("set local sandra.allow_unverified_lead_phone = 'on'");
+  await db.query(
+    `insert into public.contacts(id,org_id,first_name,phone_1,phone_2,phone_3,phone_1_type,phone_2_type,phone_3_type,do_not_contact)
+     values ($1,$2,'Test',$3,$4,$5,$6,$7,$8,$9)`,
+    [id, extra.orgId ?? org, phones[0], phones[1], phones[2], t[0], t[1], t[2], extra.dnc ?? false],
+  );
+  await db.query("set local sandra.allow_unverified_lead_phone = ''");
+  return id;
+}
+
+async function newProperty(contactId: string | null, extra: { training?: boolean; orgId?: string } = {}) {
+  const id = randomUUID();
+  if (extra.training) await setRole("service_role");
+  await db.query(
+    `insert into public.properties(id,org_id,address,city,state,homeowner_contact_id,status,is_training)
+     values ($1,$2,'1 Test Way','Kansas City','MO',$3,'new_lead',$4)`,
+    [id, extra.orgId ?? org, contactId, extra.training ?? false],
+  );
+  if (extra.training) await db.query("reset role");
+  return id;
+}
+
+async function contactRow(id: string) {
+  return (
+    await db.query(
+      `select phone_1, phone_1_type, phone_2, phone_2_type, phone_3, phone_3_type,
+              main_phone_e164, main_phone_set_at, main_phone_set_by, do_not_contact
+         from public.contacts where id = $1`,
+      [id],
+    )
+  ).rows[0];
+}
+
+async function callFn(property: string, e164: string, replaceSlot: number | null = null, who = actor, orgId = org) {
+  await setRole("service_role");
+  try {
+    const r = await db.query("select public.fn_set_contact_main_phone($1,$2,$3,$4,$5) as v", [
+      orgId,
+      property,
+      e164,
+      replaceSlot,
+      who,
+    ]);
+    return r.rows[0].v as { changed: boolean; from_slot: number | null; added: boolean; replaced_slot: number | null };
+  } finally {
+    // After a refusal the transaction is aborted; expectCode rolls back to its savepoint and resets the role.
+    await db.query("reset role").catch(() => {});
+  }
+}
+
+async function expectCode(run: () => Promise<unknown>, code: string) {
+  await db.query("savepoint expected_error");
+  let caught: unknown;
+  try {
+    await run();
+  } catch (error) {
+    caught = error;
+  }
+  await db.query("rollback to savepoint expected_error");
+  await db.query("release savepoint expected_error");
+  await db.query("reset role");
+  expect(caught, `expected ${code}`).toMatchObject({ message: expect.stringContaining(`${code}:`) });
+}
+
+beforeAll(async () => {
+  db = new Client({ connectionString: url });
+  await db.connect();
+  await db.query(ROLLBACK);
+  await db.query(MIGRATION);
+});
+
+afterAll(async () => {
+  await db.end();
+});
+
+beforeEach(async () => {
+  await db.query("begin");
+  org = randomUUID();
+  actor = randomUUID();
+  outsider = randomUUID();
+  await db.query("insert into auth.users(id) values ($1),($2)", [actor, outsider]);
+  await db.query("insert into public.organizations(id,name) values ($1,$2)", [org, `main-phone ${org}`]);
+  await db.query("insert into public.memberships(user_id,org_id,role) values ($1,$2,'owner')", [actor, org]);
+});
+
+afterEach(async () => {
+  await db.query("rollback");
+  await db.query("reset role").catch(() => {});
+});
+
+describe("fn_set_contact_main_phone: success paths", () => {
+  it("makes a saved number main: it moves to slot 1, types travel, the marker is set", async () => {
+    const c = await newContact([A, B, C], ["landline", "mobile", "mobile"]);
+    const p = await newProperty(c);
+    const out = await callFn(p, B);
+    expect(out).toEqual({ changed: true, from_slot: 2, added: false, replaced_slot: null });
+    const row = await contactRow(c);
+    expect([row.phone_1, row.phone_2, row.phone_3]).toEqual([B, A, C]);
+    expect([row.phone_1_type, row.phone_2_type, row.phone_3_type]).toEqual(["mobile", "landline", "mobile"]);
+    expect(row.main_phone_e164).toBe(B);
+    expect(row.main_phone_set_by).toBe(actor);
+    expect(row.main_phone_set_at).not.toBeNull();
+  });
+
+  it("keeps a known landline type when a landline is chosen", async () => {
+    const c = await newContact([A, B, null], ["mobile", "landline", "unknown"]);
+    const p = await newProperty(c);
+    await callFn(p, B);
+    const row = await contactRow(c);
+    expect([row.phone_1, row.phone_1_type, row.phone_2, row.phone_2_type]).toEqual([B, "landline", A, "mobile"]);
+  });
+
+  it("an unknown-typed chosen number becomes mobile, and an unknown-typed number that shifts keeps its type without error", async () => {
+    const c = await newContact([A, B, C], ["mobile", "unknown", "unknown"]);
+    const p = await newProperty(c);
+    await callFn(p, B);
+    const row = await contactRow(c);
+    expect([row.phone_1, row.phone_2, row.phone_3]).toEqual([B, A, C]);
+    expect([row.phone_1_type, row.phone_2_type, row.phone_3_type]).toEqual(["mobile", "mobile", "unknown"]);
+  });
+
+  it("the unverified-phone switch is put back after the call", async () => {
+    const c = await newContact([A, B, null], ["mobile", "unknown", "unknown"]);
+    const p = await newProperty(c);
+    await callFn(p, B);
+    const flag = (await db.query("select coalesce(current_setting('sandra.allow_unverified_lead_phone', true), '') as v")).rows[0].v;
+    expect(flag).toBe("");
+  });
+
+  it("the number already in slot 1 can be made main without reordering", async () => {
+    const c = await newContact([A, B, null]);
+    const p = await newProperty(c);
+    const out = await callFn(p, A);
+    expect(out).toEqual({ changed: true, from_slot: 1, added: false, replaced_slot: null });
+    const row = await contactRow(c);
+    expect([row.phone_1, row.phone_2]).toEqual([A, B]);
+    expect(row.main_phone_e164).toBe(A);
+  });
+
+  it("is idempotent: the same call again changes nothing", async () => {
+    const c = await newContact([A, B, null]);
+    const p = await newProperty(c);
+    await callFn(p, B);
+    const first = await contactRow(c);
+    const again = await callFn(p, B);
+    expect(again).toEqual({ changed: false, from_slot: 1, added: false, replaced_slot: null });
+    const second = await contactRow(c);
+    expect(second).toEqual(first);
+  });
+
+  it("matches a number saved in a different format", async () => {
+    const c = await newContact(["(816) 555-0101", "816-555-0102", null]);
+    const p = await newProperty(c);
+    const out = await callFn(p, B);
+    expect(out.added).toBe(false);
+    const row = await contactRow(c);
+    expect([row.phone_1, row.phone_2]).toEqual(["816-555-0102", "(816) 555-0101"]);
+    expect(row.main_phone_e164).toBe(B);
+  });
+
+  it("adds a new number into a free slot as the main number, typed mobile, others after it in order", async () => {
+    const c = await newContact([A, B, null], ["landline", "mobile", "unknown"]);
+    const p = await newProperty(c);
+    const out = await callFn(p, C);
+    expect(out).toEqual({ changed: true, from_slot: null, added: true, replaced_slot: null });
+    const row = await contactRow(c);
+    expect([row.phone_1, row.phone_2, row.phone_3]).toEqual([C, A, B]);
+    expect([row.phone_1_type, row.phone_2_type, row.phone_3_type]).toEqual(["mobile", "landline", "mobile"]);
+    expect(row.main_phone_e164).toBe(C);
+  });
+
+  it("adds a number to a contact with no phones", async () => {
+    const c = await newContact([null, null, null], ["unknown", "unknown", "unknown"]);
+    const p = await newProperty(c);
+    await callFn(p, A);
+    const row = await contactRow(c);
+    expect([row.phone_1, row.phone_1_type, row.phone_2, row.phone_3]).toEqual([A, "mobile", null, null]);
+  });
+
+  it("when all three are full and a slot is named, that number is replaced and nothing else is lost", async () => {
+    const c = await newContact([A, B, C], ["landline", "mobile", "mobile"]);
+    const p = await newProperty(c);
+    const out = await callFn(p, D, 2);
+    expect(out).toEqual({ changed: true, from_slot: null, added: true, replaced_slot: 2 });
+    const row = await contactRow(c);
+    expect([row.phone_1, row.phone_2, row.phone_3]).toEqual([D, A, C]);
+    expect([row.phone_1_type, row.phone_2_type, row.phone_3_type]).toEqual(["mobile", "landline", "mobile"]);
+  });
+
+  it("a replace slot sent when a slot is free, or for a number that is already saved, drops nothing", async () => {
+    const c = await newContact([A, B, null]);
+    const p = await newProperty(c);
+    const out = await callFn(p, C, 1);
+    expect(out.replaced_slot).toBeNull();
+    expect((await contactRow(c)).phone_3).toBe(B);
+    const c2 = await newContact([B, C, D]);
+    const p2 = await newProperty(c2);
+    const out2 = await callFn(p2, D, 1);
+    expect(out2.replaced_slot).toBeNull();
+    const row = await contactRow(c2);
+    expect([row.phone_1, row.phone_2, row.phone_3]).toEqual([D, B, C]);
+  });
+
+  it("a sent message to the replaced number does not block the replacement", async () => {
+    const c = await newContact([A, B, C]);
+    const p = await newProperty(c);
+    await db.query(
+      `insert into public.messages(org_id,contact_id,channel,direction,provider,from_address,to_address,body,status)
+       values ($1,$4,'sms','outbound','sendillo',$2,$3,'x','sent')`,
+      [org, "+18165550999", C, c],
+    );
+    await expect(callFn(p, D, 3)).resolves.toMatchObject({ replaced_slot: 3 });
+  });
+});
+
+describe("fn_set_contact_main_phone: refusals (each has its own code and writes nothing)", () => {
+  it("MAIN_PHONE_SLOTS_FULL: three saved, a new number, no slot named", async () => {
+    const c = await newContact([A, B, C]);
+    const p = await newProperty(c);
+    const before = await contactRow(c);
+    await expectCode(() => callFn(p, D), "MAIN_PHONE_SLOTS_FULL");
+    expect(await contactRow(c)).toEqual(before);
+  });
+
+  it("MAIN_PHONE_QUEUED_MESSAGES: the number to replace still has queued, pending or paused texts", async () => {
+    for (const [n, status] of ["queued", "pending", "paused"].entries()) {
+      const one = `+181655503${n}1`;
+      const two = `+181655503${n}2`;
+      const three = `+181655503${n}3`;
+      const c = await newContact([one, two, three]);
+      const p = await newProperty(c);
+      await db.query(
+        `insert into public.messages(org_id,contact_id,channel,direction,provider,from_address,to_address,body,status)
+         values ($1,$5,'sms','outbound','sendillo',$2,$3,'x',$4)`,
+        [org, "+18165550999", two, status, c],
+      );
+      const before = await contactRow(c);
+      await expectCode(() => callFn(p, D, 2), "MAIN_PHONE_QUEUED_MESSAGES");
+      expect(await contactRow(c)).toEqual(before);
+      await db.query("delete from public.messages where org_id = $1", [org]);
+    }
+  });
+
+  it("another contact's queued text to the same number does not block the replacement", async () => {
+    const c = await newContact([A, B, C]);
+    const p = await newProperty(c);
+    const other = await newContact(["+18165550888", null, null]);
+    await db.query(
+      `insert into public.messages(org_id,contact_id,channel,direction,provider,from_address,to_address,body,status)
+       values ($1,$2,'sms','outbound','sendillo','+18165550999',$3,'x','queued')`,
+      [org, other, B],
+    );
+    await expect(callFn(p, D, 2)).resolves.toMatchObject({ replaced_slot: 2 });
+  });
+
+  it("MAIN_PHONE_NUMBER_DNC: a registry number is never written and the lead is not locked", async () => {
+    const c = await newContact([A, B, null]);
+    const p = await newProperty(c);
+    await db.query(
+      `insert into public.global_phone_dnc_registry(org_id,phone_e164,first_consumer_id,first_source_event_id,first_evidence_sha256)
+       values ($1,$2,$3,'evt-1',$4)`,
+      [org, C, randomUUID(), "a".repeat(64)],
+    );
+    const before = await contactRow(c);
+    await expectCode(() => callFn(p, C), "MAIN_PHONE_NUMBER_DNC");
+    const after = await contactRow(c);
+    expect(after).toEqual(before);
+    expect(after.do_not_contact).toBe(false);
+    const locked = (await db.query("select is_dnc_locked from public.properties where id = $1", [p])).rows[0].is_dnc_locked;
+    expect(locked).toBe(false);
+  });
+
+  it("a registry number already saved on the contact is refused too", async () => {
+    const c = await newContact([A, B, null]);
+    const p = await newProperty(c);
+    await db.query(
+      `insert into public.global_phone_dnc_registry(org_id,phone_e164,first_consumer_id,first_source_event_id,first_evidence_sha256)
+       values ($1,$2,$3,'evt-2',$4)`,
+      [org, B, randomUUID(), "b".repeat(64)],
+    );
+    await expectCode(() => callFn(p, B), "MAIN_PHONE_NUMBER_DNC");
+  });
+
+  it("MAIN_PHONE_NUMBER_IN_USE: another contact in the org already has it as phone_1", async () => {
+    await newContact([C, null, null]);
+    const c = await newContact([A, B, null]);
+    const p = await newProperty(c);
+    const before = await contactRow(c);
+    await expectCode(() => callFn(p, C), "MAIN_PHONE_NUMBER_IN_USE");
+    expect(await contactRow(c)).toEqual(before);
+  });
+
+  it("the same number as another org's phone_1 is fine", async () => {
+    const otherOrg = randomUUID();
+    await db.query("insert into public.organizations(id,name) values ($1,'other')", [otherOrg]);
+    await newContact([C, null, null], undefined, { orgId: otherOrg });
+    const c = await newContact([A, null, null]);
+    const p = await newProperty(c);
+    await expect(callFn(p, C)).resolves.toMatchObject({ changed: true });
+  });
+
+  it("MAIN_PHONE_NO_HOMEOWNER: no contact, another org's property, or a deleted lead", async () => {
+    const orphan = await newProperty(null);
+    await expectCode(() => callFn(orphan, A), "MAIN_PHONE_NO_HOMEOWNER");
+    const c = await newContact([A, null, null]);
+    const p = await newProperty(c);
+    const otherOrg = randomUUID();
+    await db.query("insert into public.organizations(id,name) values ($1,'other')", [otherOrg]);
+    await db.query("insert into public.memberships(user_id,org_id,role) values ($1,$2,'owner')", [actor, otherOrg]);
+    await expectCode(() => callFn(p, B, null, actor, otherOrg), "MAIN_PHONE_NO_HOMEOWNER");
+    await db.query("update public.properties set deleted_at = now() where id = $1", [p]);
+    await expectCode(() => callFn(p, B), "MAIN_PHONE_NO_HOMEOWNER");
+  });
+
+  it("MAIN_PHONE_TRAINING: a practice lead is read-only", async () => {
+    const c = await newContact([A, B, null]);
+    const p = await newProperty(c, { training: true });
+    await expectCode(() => callFn(p, B), "MAIN_PHONE_TRAINING");
+  });
+
+  it("MAIN_PHONE_DNC_LOCKED: a locked property, or a do-not-contact contact", async () => {
+    const c = await newContact([A, B, null]);
+    const p = await newProperty(c);
+    await db.query("update public.properties set is_dnc_locked = true where id = $1", [p]);
+    await expectCode(() => callFn(p, B), "MAIN_PHONE_DNC_LOCKED");
+    const c2 = await newContact([C, D, null], undefined, { dnc: true });
+    const p2 = await newProperty(c2);
+    await expectCode(() => callFn(p2, D), "MAIN_PHONE_DNC_LOCKED");
+  });
+
+  it("MAIN_PHONE_INVALID_NUMBER and MAIN_PHONE_INVALID_SLOT", async () => {
+    const c = await newContact([A, B, C]);
+    const p = await newProperty(c);
+    for (const bad of ["not a number", "+441234567890", "+18165550", ""]) {
+      await expectCode(() => callFn(p, bad), "MAIN_PHONE_INVALID_NUMBER");
+    }
+    await expectCode(() => callFn(p, D, 4), "MAIN_PHONE_INVALID_SLOT");
+    await expectCode(() => callFn(p, D, 0), "MAIN_PHONE_INVALID_SLOT");
+  });
+
+  it("MAIN_PHONE_NOT_MEMBER: an actor outside the org is refused", async () => {
+    const c = await newContact([A, B, null]);
+    const p = await newProperty(c);
+    await expectCode(() => callFn(p, B, null, outsider), "MAIN_PHONE_NOT_MEMBER");
+    expect((await contactRow(c)).main_phone_e164).toBeNull();
+  });
+
+  it("only service_role may execute the function", async () => {
+    const c = await newContact([A, B, null]);
+    const p = await newProperty(c);
+    await db.query("savepoint no_exec");
+    await db.query("set local role authenticated");
+    await expect(
+      db.query("select public.fn_set_contact_main_phone($1,$2,$3,null,$4)", [org, p, B, actor]),
+    ).rejects.toMatchObject({ code: "42501" });
+    await db.query("rollback to savepoint no_exec");
+    await db.query("reset role");
+    expect((await contactRow(c)).main_phone_e164).toBeNull();
+  });
+});
+
+describe("marker invariant (trigger contacts_main_phone_marker_guard)", () => {
+  async function marked() {
+    const c = await newContact([A, B, C]);
+    const p = await newProperty(c);
+    await callFn(p, B);
+    return { c, p };
+  }
+
+  it("a writer that changes phone_1 to another number clears the marker (skip trace / CSV / hand edit)", async () => {
+    const { c } = await marked();
+    await db.query("update public.contacts set phone_1 = $2, phone_1_type = 'mobile' where id = $1", [c, C]);
+    const row = await contactRow(c);
+    expect(row.main_phone_e164).toBeNull();
+    expect(row.main_phone_set_at).toBeNull();
+    expect(row.main_phone_set_by).toBeNull();
+  });
+
+  it("removing phone_1 clears the marker, and putting the number back does not bring it back", async () => {
+    const { c } = await marked();
+    await db.query("update public.contacts set phone_1 = null where id = $1", [c]);
+    expect((await contactRow(c)).main_phone_e164).toBeNull();
+    await db.query("update public.contacts set phone_1 = $2, phone_1_type = 'mobile' where id = $1", [c, B]);
+    expect((await contactRow(c)).main_phone_e164).toBeNull();
+  });
+
+  it("changing phone_2 or phone_3, or rewriting phone_1 in another format, keeps the marker", async () => {
+    const { c } = await marked();
+    await db.query("update public.contacts set phone_2 = $2 where id = $1", [c, D]);
+    expect((await contactRow(c)).main_phone_e164).toBe(B);
+    await db.query("update public.contacts set phone_1 = '(816) 555-0102' where id = $1", [c]);
+    expect((await contactRow(c)).main_phone_e164).toBe(B);
+  });
+
+  it("a marker that does not match phone_1 cannot be written", async () => {
+    const c = await newContact([A, B, null]);
+    await db.query("update public.contacts set main_phone_e164 = $2, main_phone_set_at = now() where id = $1", [c, B]);
+    const row = await contactRow(c);
+    expect(row.main_phone_e164).toBeNull();
+    expect(row.main_phone_set_at).toBeNull();
+    await db.query("update public.contacts set main_phone_e164 = $2, main_phone_set_at = now() where id = $1", [c, A]);
+    expect((await contactRow(c)).main_phone_e164).toBe(A);
+  });
+
+  it("an insert with a mismatched or malformed marker is cleared", async () => {
+    const id = randomUUID();
+    await db.query(
+      "insert into public.contacts(id,org_id,first_name,phone_1,phone_1_type,main_phone_e164) values ($1,$2,'T',$3,'mobile',$4)",
+      [id, org, A, B],
+    );
+    expect((await contactRow(id)).main_phone_e164).toBeNull();
+    await db.query("update public.contacts set main_phone_e164 = '816-555-0101' where id = $1", [id]);
+    expect((await contactRow(id)).main_phone_e164).toBeNull();
+  });
+
+  it("existing contacts and untouched writes are unaffected: no marker, no change", async () => {
+    const c = await newContact([A, B, null]);
+    await db.query("update public.contacts set first_name = 'Renamed', phone_2 = $2 where id = $1", [c, C]);
+    const row = await contactRow(c);
+    expect(row.main_phone_e164).toBeNull();
+    expect([row.phone_1, row.phone_2]).toEqual([A, C]);
+  });
+});
+
+describe("rollback", () => {
+  it("removes the function, trigger and columns, and the migration applies again afterwards", async () => {
+    await db.query("rollback");
+    await db.query(ROLLBACK);
+    const gone = await db.query(
+      `select
+         (select count(*)::int from information_schema.columns where table_schema='public' and table_name='contacts' and column_name like 'main_phone_%') as cols,
+         (select count(*)::int from pg_proc where proname in ('fn_set_contact_main_phone','contacts_main_phone_marker_guard')) as fns,
+         (select count(*)::int from pg_trigger where tgname = 'contacts_main_phone_marker_guard') as trg`,
+    );
+    expect(gone.rows[0]).toEqual({ cols: 0, fns: 0, trg: 0 });
+    await db.query(MIGRATION);
+    const back = await db.query(
+      "select count(*)::int as n from information_schema.columns where table_schema='public' and table_name='contacts' and column_name like 'main_phone_%'",
+    );
+    expect(back.rows[0].n).toBe(3);
+    await db.query("begin");
+  });
+});
