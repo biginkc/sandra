@@ -184,4 +184,11 @@ describe("Lead Detail v2 integration contract", () => {
       "mainPhoneE164={lead.homeowner.main_phone_e164 ?? null}",
     );
   });
+
+  it("turns the phone controls off, with a reason, when the homeowner shown is only a fallback", () => {
+    const start = source.indexOf("<LeadPhoneNumbers");
+    const block = source.slice(start, start + 1400);
+    expect(block).toContain("disabled={homeownerIsFallback}");
+    expect(block).toContain("This lead has no saved homeowner contact, so numbers can't be changed here.");
+  });
 });

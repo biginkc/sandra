@@ -21,6 +21,8 @@ type Props = {
   /** contacts.main_phone_e164: the number a person marked as main, if any. */
   mainPhoneE164: string | null;
   disabled?: boolean;
+  /** One plain sentence shown when the controls are off for a reason the person can act on. */
+  disabledReason?: string;
 };
 
 const TYPE_LABEL: Record<string, string> = {
@@ -28,7 +30,7 @@ const TYPE_LABEL: Record<string, string> = {
   landline: "Landline",
 };
 
-export function LeadPhoneNumbers({ propertyId, numbers, mainPhoneE164, disabled = false }: Props) {
+export function LeadPhoneNumbers({ propertyId, numbers, mainPhoneE164, disabled = false, disabledReason }: Props) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [newNumber, setNewNumber] = useState("");
@@ -175,6 +177,12 @@ export function LeadPhoneNumbers({ propertyId, numbers, mainPhoneE164, disabled 
           </label>
         ) : null}
       </form>
+
+      {disabled && disabledReason ? (
+        <p className="text-muted-foreground text-sm" data-testid="lead-phone-numbers-disabled-reason">
+          {disabledReason}
+        </p>
+      ) : null}
 
       {notice ? (
         <p

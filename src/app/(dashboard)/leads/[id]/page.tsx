@@ -221,6 +221,8 @@ export default async function LeadDetailPage({
   }
 
   const lead = data as DetailedLead;
+  // True when the shown homeowner is a fallback (no stored homeowner_contact_id): numbers cannot be changed then.
+  let homeownerIsFallback = false;
   if (!lead.homeowner) {
     // Newer imports link people only through property_contacts; fall back to
     // whoever texted in, else the first linked person, so the lead is workable.
@@ -244,6 +246,7 @@ export default async function LeadDetailPage({
         });
       }
       lead.homeowner = (fallbackHomeowner as DetailedLead["homeowner"]) ?? null;
+      homeownerIsFallback = lead.homeowner !== null;
     }
   }
   // One request-captured instant keeps every appointment action boundary
@@ -1267,6 +1270,12 @@ export default async function LeadDetailPage({
                         entry.phone ? [{ slot: entry.slot, phone: entry.phone, type: entry.type }] : [],
                       )}
                       mainPhoneE164={lead.homeowner.main_phone_e164 ?? null}
+                      disabled={homeownerIsFallback}
+                      disabledReason={
+                        homeownerIsFallback
+                          ? "This lead has no saved homeowner contact, so numbers can't be changed here."
+                          : undefined
+                      }
                     />
                   </fieldset>
                   <Row label="Email" value={lead.homeowner.email} />

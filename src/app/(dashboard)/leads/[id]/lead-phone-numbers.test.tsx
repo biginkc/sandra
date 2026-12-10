@@ -131,6 +131,21 @@ describe("LeadPhoneNumbers", () => {
     expect(mocks.toastSuccess).not.toHaveBeenCalled();
   });
 
+  it("shows the reason in plain words when the controls are off for a missing homeowner contact", () => {
+    render(
+      <LeadPhoneNumbers
+        propertyId="p1"
+        numbers={[A]}
+        mainPhoneE164={null}
+        disabled
+        disabledReason="This lead has no saved homeowner contact, so numbers can't be changed here."
+      />,
+    );
+    expect(screen.getByTestId("lead-phone-numbers-disabled-reason")).toHaveTextContent("no saved homeowner contact");
+    expect(screen.getByTestId("lead-make-main-1")).toBeDisabled();
+    expect(screen.getByTestId("lead-add-number-submit")).toBeDisabled();
+  });
+
   it("when disabled (practice lead), every control is off and nothing is sent", () => {
     renderBlock([A, B], null, true);
     expect(screen.getByTestId("lead-make-main-1")).toBeDisabled();
