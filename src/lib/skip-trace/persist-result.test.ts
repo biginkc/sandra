@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { normalizePhone, persistSkipTraceResult } from "./persist-result";
+import type { SkipTraceResult } from "./types";
 
 describe("normalizePhone", () => {
   it("prepends +1 to a bare 10-digit US number (Tracerfy's default)", () => {
@@ -257,6 +258,185 @@ describe("persistSkipTraceResult DNC finalization", () => {
         raw: {},
       }),
     ).rejects.toThrow("contact disappeared before the write was confirmed");
+  });
+});
+
+describe("persistSkipTraceResult respects a chosen main number", () => {
+  const MAIN = "+18165550102";
+  const OTHER_MOBILE = "+18165550103";
+
+  type ContactState = {
+    phone_1: string | null;
+    phone_1_type: string;
+    phone_2: string | null;
+    phone_2_type: string;
+    phone_3: string | null;
+    phone_3_type: string;
+    main_phone_e164: string | null;
+  };
+
+  function run(
+    contact: ContactState,
+    opts: { updateRows?: Array<{ id: string }> } = {},
+  ) {
+    const propertyBuilder = chainWithMaybeSingle({
+      data: {
+        id: "property-1",
+        org_id: "org-1",
+        homeowner_contact_id: "contact-1",
+        is_dnc_locked: false,
+      },
+      error: null,
+    });
+    const writes: Array<Record<string, unknown>> = [];
+    const guards: Array<[string, string, unknown]> = [];
+    const from = vi.fn((table: string) => {
+      if (table === "properties") return propertyBuilder;
+      if (table !== "contacts") throw new Error(`unexpected table ${table}`);
+      const builder: Record<string, ReturnType<typeof vi.fn>> = {};
+      let updating = false;
+      builder.select = vi.fn(() =>
+        updating
+          ? Promise.resolve({
+              data: opts.updateRows ?? [{ id: "contact-1" }],
+              error: null,
+            })
+          : builder,
+      );
+      builder.eq = vi.fn((column: string, value: unknown) => {
+        if (updating) guards.push(["eq", column, value]);
+        return builder;
+      });
+      builder.is = vi.fn((column: string, value: unknown) => {
+        if (updating) guards.push(["is", column, value]);
+        return builder;
+      });
+      builder.or = vi.fn(() =>
+        Promise.resolve({ data: [{ id: "contact-1" }], error: null }),
+      );
+      builder.update = vi.fn((values: Record<string, unknown>) => {
+        updating = true;
+        writes.push(values);
+        return builder;
+      });
+      builder.maybeSingle = vi.fn(() =>
+        Promise.resolve({
+          data: {
+            ...contact,
+            email: null,
+            first_name: "T",
+            last_name: "T",
+            do_not_contact: false,
+          },
+          error: null,
+        }),
+      );
+      return builder;
+    });
+    return { from, writes, guards };
+  }
+
+  const trace: SkipTraceResult = {
+    propertyId: "property-1",
+    hit: true,
+    persons: [
+      {
+        isOwner: true,
+        // A known mobile the trace would normally promote over a landline.
+        phones: [
+          { number: "8165550103", type: "Mobile", dnc: false, rank: 1 },
+          { number: "8165550104", type: "Landline", dnc: false, rank: 2 },
+        ],
+        emails: [],
+      },
+    ],
+    creditsDeducted: 1,
+    raw: {},
+  };
+
+  it("keeps a chosen landline in slot 1 instead of promoting a mobile over it", async () => {
+    const { from, writes } = run({
+      phone_1: MAIN,
+      phone_1_type: "landline",
+      phone_2: null,
+      phone_2_type: "unknown",
+      phone_3: null,
+      phone_3_type: "unknown",
+      main_phone_e164: MAIN,
+    });
+    await persistSkipTraceResult({ from } as never, "org-1", trace);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({
+      phone_1: MAIN,
+      phone_1_type: "landline",
+      phone_2: OTHER_MOBILE,
+      phone_2_type: "mobile",
+    });
+  });
+
+  it("without a chosen number the old behaviour is unchanged: the mobile is promoted over a landline", async () => {
+    const { from, writes } = run({
+      phone_1: MAIN,
+      phone_1_type: "landline",
+      phone_2: null,
+      phone_2_type: "unknown",
+      phone_3: null,
+      phone_3_type: "unknown",
+      main_phone_e164: null,
+    });
+    await persistSkipTraceResult({ from } as never, "org-1", trace);
+    expect(writes[0]).toMatchObject({
+      phone_1: OTHER_MOBILE,
+      phone_1_type: "mobile",
+      phone_2: MAIN,
+      phone_2_type: "landline",
+    });
+  });
+
+  it("writes only if phone_1 is still the value it read (compare-and-set)", async () => {
+    const { from, guards } = run({
+      phone_1: MAIN,
+      phone_1_type: "landline",
+      phone_2: null,
+      phone_2_type: "unknown",
+      phone_3: null,
+      phone_3_type: "unknown",
+      main_phone_e164: MAIN,
+    });
+    await persistSkipTraceResult({ from } as never, "org-1", trace);
+    expect(guards).toContainEqual(["eq", "phone_1", MAIN]);
+  });
+
+  it("guards an empty phone_1 with is-null", async () => {
+    const { from, guards } = run({
+      phone_1: null,
+      phone_1_type: "unknown",
+      phone_2: null,
+      phone_2_type: "unknown",
+      phone_3: null,
+      phone_3_type: "unknown",
+      main_phone_e164: null,
+    });
+    await persistSkipTraceResult({ from } as never, "org-1", trace);
+    expect(guards).toContainEqual(["is", "phone_1", null]);
+  });
+
+  it("fails loudly, writing nothing from the stale snapshot, when phone_1 changed under it", async () => {
+    const { from } = run(
+      {
+        phone_1: MAIN,
+        phone_1_type: "landline",
+        phone_2: null,
+        phone_2_type: "unknown",
+        phone_3: null,
+        phone_3_type: "unknown",
+        main_phone_e164: MAIN,
+      },
+      { updateRows: [] },
+    );
+    await expect(
+      persistSkipTraceResult({ from } as never, "org-1", trace),
+    ).rejects.toThrow("write was not confirmed");
   });
 });
 

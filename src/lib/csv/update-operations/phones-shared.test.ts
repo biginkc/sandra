@@ -138,7 +138,95 @@ describe("phone update DNC write proof", () => {
   });
 });
 
-function readResult(data: { do_not_contact: boolean } | null) {
+describe("phone update respects a chosen main number", () => {
+  const MAIN = "+18165550102";
+  const row = (phone1: string) => ({
+    rowIndex: 7,
+    parsedRow: {
+      Address: "1 Main St",
+      "Phone 1": phone1,
+      "Phone 1 Type": "Mobile",
+    },
+    property,
+  });
+
+  it("rejects a row that would change phone_1 when a main number was chosen, and writes nothing", async () => {
+    const from = vi.fn(() =>
+      readResult({ do_not_contact: false, main_phone_e164: MAIN }),
+    );
+    const result = await buildPhonesOp("homeowner").apply(
+      { supabase: { from } as never, userId: null },
+      row("8165550100"),
+      { dryRun: false },
+    );
+    expect(result).toMatchObject({
+      kind: "rejected",
+      reason: "main-number-chosen",
+    });
+    expect(from).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects it in a dry run too", async () => {
+    const from = vi.fn(() =>
+      readResult({ do_not_contact: false, main_phone_e164: MAIN }),
+    );
+    const result = await buildPhonesOp("homeowner").apply(
+      { supabase: { from } as never, userId: null },
+      row("8165550100"),
+      { dryRun: true },
+    );
+    expect(result).toMatchObject({ reason: "main-number-chosen" });
+  });
+
+  it("allows a row that writes the same main number, or leaves phone_1 blank", async () => {
+    const calls = [
+      readResult({ do_not_contact: false, main_phone_e164: MAIN }),
+      updateResult([{ id: "contact-1" }]),
+    ];
+    const sameResult = await buildPhonesOp("homeowner").apply(
+      { supabase: { from: vi.fn(() => calls.shift()) } as never, userId: null },
+      row("(816) 555-0102"),
+      { dryRun: false },
+    );
+    expect(sameResult.kind).toBe("updated");
+
+    const blankCalls = [
+      readResult({ do_not_contact: false, main_phone_e164: MAIN }),
+      updateResult([{ id: "contact-1" }]),
+    ];
+    const blank = await buildPhonesOp("homeowner").apply(
+      { supabase: { from: vi.fn(() => blankCalls.shift()) } as never, userId: null },
+      {
+        rowIndex: 8,
+        parsedRow: {
+          Address: "1 Main St",
+          "Phone 1": "",
+          "Phone 2": "8165550105",
+          "Phone 2 Type": "Mobile",
+        },
+        property,
+      },
+      { dryRun: false },
+    );
+    expect(blank.kind).toBe("updated");
+  });
+
+  it("a contact with no chosen number behaves as before, and the write only lands while no choice exists", async () => {
+    const update = updateResult([{ id: "contact-1" }]);
+    const calls = [readResult({ do_not_contact: false, main_phone_e164: null }), update];
+    const result = await buildPhonesOp("homeowner").apply(
+      { supabase: { from: vi.fn(() => calls.shift()) } as never, userId: null },
+      row("8165550100"),
+      { dryRun: false },
+    );
+    expect(result.kind).toBe("updated");
+    expect(update.is).toHaveBeenCalledWith("main_phone_e164", null);
+  });
+});
+
+function readResult(
+  data: { do_not_contact: boolean; main_phone_e164?: string | null } | null,
+) {
   const builder: Record<string, ReturnType<typeof vi.fn>> = {};
   builder.select = vi.fn(() => builder);
   builder.eq = vi.fn(() => builder);
@@ -150,6 +238,7 @@ function updateResult(data: Array<{ id: string }>) {
   const builder: Record<string, ReturnType<typeof vi.fn>> = {};
   builder.update = vi.fn(() => builder);
   builder.eq = vi.fn(() => builder);
+  builder.is = vi.fn(() => builder);
   builder.select = vi.fn(() => Promise.resolve({ data, error: null }));
   return builder;
 }

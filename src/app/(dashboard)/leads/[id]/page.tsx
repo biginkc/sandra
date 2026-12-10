@@ -107,6 +107,7 @@ import {
 import type { LeadEvent } from "./lead-events";
 import { AddNoteComposer } from "./notes-feed";
 import { HaveNormaCallButton } from "./have-norma-call-button";
+import { LeadPhoneNumbers } from "./lead-phone-numbers";
 import { NormaQueueChip, type NormaQueueChipEntry } from "./norma-queue-chip";
 import {
   NORMA_REQUEST_VIEW_COLUMNS,
@@ -1253,6 +1254,21 @@ export default async function LeadDetailPage({
                   </div>
                   <Row label="Phone 2" value={formatPhoneDisplay(lead.homeowner.phone_2)} mono />
                   <Row label="Phone 3" value={formatPhoneDisplay(lead.homeowner.phone_3)} mono />
+                  <fieldset disabled={training} inert={training || undefined} className="contents">
+                    <LeadPhoneNumbers
+                      propertyId={lead.id}
+                      numbers={(
+                        [
+                          { slot: 1, phone: lead.homeowner.phone_1, type: lead.homeowner.phone_1_type },
+                          { slot: 2, phone: lead.homeowner.phone_2, type: lead.homeowner.phone_2_type },
+                          { slot: 3, phone: lead.homeowner.phone_3, type: lead.homeowner.phone_3_type },
+                        ] as const
+                      ).flatMap((entry) =>
+                        entry.phone ? [{ slot: entry.slot, phone: entry.phone, type: entry.type }] : [],
+                      )}
+                      mainPhoneE164={lead.homeowner.main_phone_e164 ?? null}
+                    />
+                  </fieldset>
                   <Row label="Email" value={lead.homeowner.email} />
                   <Row label="Mailing" value={homeownerMailingAddress} />
                   <Row

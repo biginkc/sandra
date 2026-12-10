@@ -151,7 +151,7 @@ export function buildPhonesOp(role: Role): SubOperationModule {
       const { data: currentContact, error: contactReadError } =
         await ctx.supabase
           .from("contacts")
-          .select("do_not_contact")
+          .select("do_not_contact, main_phone_e164")
           .eq("id", contactId)
           .eq("org_id", property.org_id)
           .maybeSingle();
@@ -178,6 +178,22 @@ export function buildPhonesOp(role: Role): SubOperationModule {
       }
       if (currentContact.do_not_contact && dncFlagged) {
         return { kind: "unchanged", rowIndex, address, reason: "no-change" };
+      }
+
+      // A person chose this contact's main number ("Make main number"). A CSV
+      // row must not quietly replace it; the row is rejected so the person
+      // can decide. Writing the same number again is not a change.
+      const mainPhone = currentContact.main_phone_e164 ?? null;
+      const rowChangesPhone1 = !dncFlagged && update.phone_1 != null;
+      if (mainPhone && rowChangesPhone1 && update.phone_1 !== mainPhone) {
+        return {
+          kind: "rejected",
+          rowIndex,
+          address,
+          reason: "main-number-chosen",
+          detail:
+            'A person chose this contact\'s main number, so "Phone 1" was not changed. Change it from the lead page (Make main number), or leave "Phone 1" blank.',
+        };
       }
 
       // Permanent DNC must be a flag-only transition. A row that also
@@ -257,12 +273,17 @@ export function buildPhonesOp(role: Role): SubOperationModule {
           }
         }
       } else if (!options.dryRun) {
-        const { data: updatedContacts, error } = await ctx.supabase
+        let write = ctx.supabase
           .from("contacts")
           .update(writeUpdate)
           .eq("id", contactId)
-          .eq("org_id", property.org_id)
-          .select("id");
+          .eq("org_id", property.org_id);
+        // Only write phone_1 over a contact that still has no chosen main
+        // number: a choice made after the read above must not be undone.
+        if (rowChangesPhone1 && !mainPhone) {
+          write = write.is("main_phone_e164", null);
+        }
+        const { data: updatedContacts, error } = await write.select("id");
         if (error) {
           if (error.message.includes("DNC_LOCKED")) return dncLockedResult;
           return {

@@ -175,4 +175,13 @@ describe("Lead Detail v2 integration contract", () => {
       "<SkipTraceButton propertyId={lead.id} />\n      <span",
     );
   });
+
+  it("offers Make main number / Add number inside the Homeowner section, locked for practice leads", () => {
+    const start = source.indexOf("<LeadPhoneNumbers");
+    expect(start).toBeGreaterThan(-1);
+    expect(source.slice(start - 200, start)).toContain("disabled={training}");
+    expect(source.slice(start, start + 900)).toContain(
+      "mainPhoneE164={lead.homeowner.main_phone_e164 ?? null}",
+    );
+  });
 });
