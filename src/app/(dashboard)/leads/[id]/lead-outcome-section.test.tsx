@@ -165,7 +165,7 @@ describe("lead page outcome section", () => {
     render(page());
     expect(screen.queryByTestId("message-move-to-lead")).toBeNull();
     expect(screen.queryByText("Book appt")).toBeNull();
-    expect(screen.getByTestId("dispo-dnc-deferred")).toBeDisabled();
+    expect(screen.getByTestId("dispo-dnc")).toHaveTextContent("Do not call");
   });
 
   it("shows the saved outcome and follows a refreshed server value", async () => {

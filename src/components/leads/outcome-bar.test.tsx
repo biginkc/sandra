@@ -86,13 +86,29 @@ describe("<OutcomeBar />", () => {
   });
 
   describe("lead page configuration", () => {
-    it("hides Move to Lead and Book appt and keeps DNC disabled", () => {
+    it("hides Move to Lead and Book appt and shows an enabled Do not call", () => {
       renderBar();
       expect(screen.queryByTestId("message-move-to-lead")).toBeNull();
       expect(screen.queryByTestId("book-appointment")).toBeNull();
-      const dnc = screen.getByTestId("dispo-dnc-deferred");
-      expect(dnc).toBeDisabled();
-      expect(dnc).toHaveTextContent("Permanent DNC unavailable here");
+      const dnc = screen.getByTestId("dispo-dnc");
+      expect(dnc).toBeEnabled();
+      expect(dnc).toHaveTextContent("Do not call");
+    });
+
+    it("Do not call saves dnc only after the confirm is accepted", async () => {
+      const user = userEvent.setup();
+      const confirmSpy = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
+      renderBar();
+      await user.click(screen.getByTestId("dispo-dnc"));
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(setOutreachDispoMock).not.toHaveBeenCalled();
+
+      confirmSpy.mockReturnValueOnce(true);
+      await user.click(screen.getByTestId("dispo-dnc"));
+      expect(setOutreachDispoMock).toHaveBeenCalledWith("prop-1", "dnc");
+      await waitFor(() => expect(screen.getByTestId("dispo-dnc")).toBeDisabled());
+      expect(screen.getByTestId("dispo-dnc")).toHaveAttribute("aria-pressed", "true");
+      confirmSpy.mockRestore();
     });
 
     it.each([

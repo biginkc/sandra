@@ -242,10 +242,8 @@ function expectSharedOutcomeControls({
   );
   expect(screen.getByTestId("dispo-not-interested")).toBeInTheDocument();
   expect(screen.getByTestId("dispo-follow-up")).toHaveTextContent("Follow up");
-  expect(screen.getByTestId("dispo-dnc-deferred")).toHaveTextContent(
-    "Permanent DNC unavailable here",
-  );
-  expect(screen.getByTestId("dispo-dnc-deferred")).toBeDisabled();
+  expect(screen.getByTestId("dispo-dnc")).toHaveTextContent("Do not call");
+  expect(screen.getByTestId("dispo-dnc")).toBeEnabled();
   expect(screen.getByTestId("dispo-needs-sequence")).toHaveTextContent(
     "Needs drip",
   );
@@ -1710,7 +1708,8 @@ describe("<InboxDetail />", () => {
     );
   });
 
-  it("defers permanent DNC to the confirmed compliance workflow instead of exposing a one-click Messages action", () => {
+  it("marks permanent DNC only after an explicit confirm", async () => {
+    const user = userEvent.setup();
     const data = makeData({
       contactId: "contact-permanent-dnc",
       propertyId: "prop-permanent-dnc",
@@ -1727,14 +1726,14 @@ describe("<InboxDetail />", () => {
 
     expect(screen.getByTestId("assign-dropdown-trigger")).toBeInTheDocument();
     expect(screen.getByTestId("inline-reply")).toBeInTheDocument();
-    const deferred = screen.getByTestId("dispo-dnc-deferred");
-    expect(deferred).toBeDisabled();
-    expect(deferred).toHaveAttribute(
-      "title",
-      "Permanent DNC requires the deferred confirmed compliance workflow.",
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await user.click(screen.getByTestId("dispo-dnc"));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(setOutreachDispoMock).toHaveBeenCalledWith(
+      "prop-permanent-dnc",
+      "dnc",
     );
-    expect(screen.queryByTestId("dispo-dnc")).toBeNull();
-    expect(setOutreachDispoMock).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
     expect(screen.getByTestId("assign-dropdown-trigger")).toBeInTheDocument();
     expect(screen.getByTestId("inline-reply")).toBeInTheDocument();
   });
@@ -2201,7 +2200,7 @@ describe("<InboxDetail />", () => {
     ).toHaveTextContent("not the permanent organization-wide DNC lock");
     expect(screen.getByTestId("inline-reply-restricted")).toBeInTheDocument();
     expect(screen.getByTestId("dispo-follow-up")).toBeInTheDocument();
-    expect(screen.getByTestId("dispo-dnc-deferred")).not.toHaveClass(
+    expect(screen.getByTestId("dispo-dnc")).not.toHaveClass(
       "bg-red-50",
     );
     expect(

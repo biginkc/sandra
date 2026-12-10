@@ -250,15 +250,26 @@ export function OutcomeBar({
 
       <button
         type="button"
-        disabled
-        className={cn(
-          outcomeButtonClass(false),
-          "cursor-not-allowed opacity-60",
+        onClick={() => {
+          if (isPermanentDnc) return;
+          if (
+            !window.confirm(
+              "Mark as Do not call? This permanently locks the lead and stops all texts, drips and calls. It cannot be undone.",
+            )
+          ) {
+            return;
+          }
+          apply("dnc");
+        }}
+        disabled={pending || isPermanentDnc}
+        aria-pressed={isPermanentDnc}
+        className={outcomeButtonClass(
+          isPermanentDnc,
+          "bg-red-50 border-red-200 text-red-700",
         )}
-        data-testid="dispo-dnc-deferred"
-        title="Permanent DNC requires the deferred confirmed compliance workflow."
+        data-testid="dispo-dnc"
       >
-        Permanent DNC unavailable here
+        Do not call
       </button>
 
       <div data-testid="dispo-needs-sequence">
