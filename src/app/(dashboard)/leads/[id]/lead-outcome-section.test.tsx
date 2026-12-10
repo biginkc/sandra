@@ -161,11 +161,26 @@ describe("lead page outcome section", () => {
     }
   });
 
+  it("retries Do not call after a committed failure until it succeeds", async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    setOutreachDispoMock.mockResolvedValueOnce({ ok: false, error: "drip stop failed", committed: true });
+    render(page());
+    await user.click(screen.getByTestId("dispo-dnc"));
+    await waitFor(() => expect(screen.getByTestId("dispo-dnc")).toBeEnabled());
+    expect(setOutreachDispoMock).toHaveBeenCalledWith("prop-1", "dnc");
+    setOutreachDispoMock.mockResolvedValueOnce({ ok: true });
+    await user.click(screen.getByTestId("dispo-dnc"));
+    expect(setOutreachDispoMock).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.getByTestId("dispo-dnc")).toBeDisabled());
+    confirmSpy.mockRestore();
+  });
+
   it("does not render the Messages-only controls", () => {
     render(page());
     expect(screen.queryByTestId("message-move-to-lead")).toBeNull();
     expect(screen.queryByText("Book appt")).toBeNull();
-    expect(screen.getByTestId("dispo-dnc-deferred")).toBeDisabled();
+    expect(screen.getByTestId("dispo-dnc")).toHaveTextContent("Do not call");
   });
 
   it("shows the saved outcome and follows a refreshed server value", async () => {

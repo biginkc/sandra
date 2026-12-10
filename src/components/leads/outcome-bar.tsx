@@ -102,6 +102,9 @@ export function OutcomeBar({
   const [pending, startTransition] = useTransition();
   const [failedStart, setFailedStart] = useState<{ reason: string; sequenceId: string; saved: boolean } | null>(initialFailedStart ?? null);
   const [switching, setSwitching] = useState(false);
+  // A committed-but-failed dnc save must stay retryable (server contract:
+  // retry the same dispo re-runs suppression only).
+  const [dncRetryNeeded, setDncRetryNeeded] = useState(false);
   const isLead = propertyStatus !== "prospect" || wasMovedToLead;
 
   // Follow the server value when it changes (adjust-state-during-render, no effect or remount).
@@ -117,6 +120,7 @@ export function OutcomeBar({
       const result = await setOutreachDispo(propertyId, newDispo);
       if (result.ok) {
         setDispo(newDispo);
+        if (newDispo === "dnc") setDncRetryNeeded(false);
         if (newDispo === "wrong_number") {
           toast.info(
             "Marked wrong number — consider skip-tracing a new number.",
@@ -127,6 +131,7 @@ export function OutcomeBar({
       } else if (result.committed) {
         // The outcome is saved even though the action reported a failure.
         setDispo(newDispo);
+        if (newDispo === "dnc") setDncRetryNeeded(true);
         if (previousDispo !== newDispo) onDispositionChanged?.();
         if (DRIP_AFFECTING_DISPOS.has(newDispo)) onDripChanged?.();
         toast.error(result.error);
@@ -250,15 +255,27 @@ export function OutcomeBar({
 
       <button
         type="button"
-        disabled
-        className={cn(
-          outcomeButtonClass(false),
-          "cursor-not-allowed opacity-60",
+        onClick={() => {
+          if (isPermanentDnc && !dncRetryNeeded) return;
+          if (
+            !dncRetryNeeded &&
+            !window.confirm(
+              "Mark as Do not call? This permanently locks the lead and stops all texts, drips and calls. It cannot be undone.",
+            )
+          ) {
+            return;
+          }
+          apply("dnc");
+        }}
+        disabled={pending || (isPermanentDnc && !dncRetryNeeded)}
+        aria-pressed={isPermanentDnc}
+        className={outcomeButtonClass(
+          isPermanentDnc,
+          "bg-red-50 border-red-200 text-red-700",
         )}
-        data-testid="dispo-dnc-deferred"
-        title="Permanent DNC requires the deferred confirmed compliance workflow."
+        data-testid="dispo-dnc"
       >
-        Permanent DNC unavailable here
+        Do not call
       </button>
 
       <div data-testid="dispo-needs-sequence">

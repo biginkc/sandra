@@ -237,10 +237,8 @@ test.describe("Messages cockpit — design fidelity", () => {
     await expect(page.getByTestId("dispo-not-interested")).toContainText(
       "Not interested",
     );
-    const deferredDnc = page.getByTestId("dispo-dnc-deferred");
-    await expect(deferredDnc).toContainText("Permanent DNC unavailable here");
-    await expect(deferredDnc).toBeDisabled();
-    await expect(page.getByTestId("dispo-dnc")).toHaveCount(0);
+    await expect(page.getByTestId("dispo-dnc")).toContainText("Do not call");
+    await expect(page.getByTestId("dispo-dnc-deferred")).toHaveCount(0);
     const moveToLead = page.getByTestId("message-move-to-lead");
     await expect(moveToLead).toContainText("Move to Lead");
     await expect(moveToLead).toBeDisabled();

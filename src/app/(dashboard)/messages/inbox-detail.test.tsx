@@ -242,10 +242,8 @@ function expectSharedOutcomeControls({
   );
   expect(screen.getByTestId("dispo-not-interested")).toBeInTheDocument();
   expect(screen.getByTestId("dispo-follow-up")).toHaveTextContent("Follow up");
-  expect(screen.getByTestId("dispo-dnc-deferred")).toHaveTextContent(
-    "Permanent DNC unavailable here",
-  );
-  expect(screen.getByTestId("dispo-dnc-deferred")).toBeDisabled();
+  expect(screen.getByTestId("dispo-dnc")).toHaveTextContent("Do not call");
+  expect(screen.getByTestId("dispo-dnc")).toBeEnabled();
   expect(screen.getByTestId("dispo-needs-sequence")).toHaveTextContent(
     "Needs drip",
   );
@@ -1710,7 +1708,8 @@ describe("<InboxDetail />", () => {
     );
   });
 
-  it("defers permanent DNC to the confirmed compliance workflow instead of exposing a one-click Messages action", () => {
+  it("marks permanent DNC only after an explicit confirm", async () => {
+    const user = userEvent.setup();
     const data = makeData({
       contactId: "contact-permanent-dnc",
       propertyId: "prop-permanent-dnc",
@@ -1727,16 +1726,80 @@ describe("<InboxDetail />", () => {
 
     expect(screen.getByTestId("assign-dropdown-trigger")).toBeInTheDocument();
     expect(screen.getByTestId("inline-reply")).toBeInTheDocument();
-    const deferred = screen.getByTestId("dispo-dnc-deferred");
-    expect(deferred).toBeDisabled();
-    expect(deferred).toHaveAttribute(
-      "title",
-      "Permanent DNC requires the deferred confirmed compliance workflow.",
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await user.click(screen.getByTestId("dispo-dnc"));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(setOutreachDispoMock).toHaveBeenCalledWith(
+      "prop-permanent-dnc",
+      "dnc",
     );
-    expect(screen.queryByTestId("dispo-dnc")).toBeNull();
-    expect(setOutreachDispoMock).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
     expect(screen.getByTestId("assign-dropdown-trigger")).toBeInTheDocument();
     expect(screen.getByTestId("inline-reply")).toBeInTheDocument();
+  });
+
+  it("keeps Do not call retryable after a committed failure on Messages", async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    setOutreachDispoMock.mockResolvedValueOnce({ ok: false, error: "consent write failed", committed: true });
+    const data = makeData({ contactId: "contact-prop-dnc-retry", propertyId: "prop-dnc-retry", isDncLocked: false, outreachDispo: null });
+    render(<InboxDetail data={data} assigneeEmails={{}} currentUserId="user-1" />);
+    await user.click(screen.getByTestId("dispo-dnc"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("consent write failed"));
+    expect(screen.getByTestId("dispo-dnc")).toBeEnabled();
+    setOutreachDispoMock.mockResolvedValueOnce({ ok: true });
+    await user.click(screen.getByTestId("dispo-dnc"));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(setOutreachDispoMock).toHaveBeenLastCalledWith("prop-dnc-retry", "dnc");
+    await waitFor(() => expect(screen.getByTestId("dispo-dnc")).toBeDisabled());
+    confirmSpy.mockRestore();
+  });
+
+  it("shows a plain error and saves nothing locally when Do not call fails outright", async () => {
+    const user = userEvent.setup();
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    setOutreachDispoMock.mockResolvedValueOnce({ ok: false, error: "Not signed in" });
+    const data = makeData({ contactId: "contact-prop-dnc-fail", propertyId: "prop-dnc-fail", isDncLocked: false, outreachDispo: null });
+    render(<InboxDetail data={data} assigneeEmails={{}} currentUserId="user-1" />);
+    await user.click(screen.getByTestId("dispo-dnc"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Not signed in"));
+    expect(screen.getByTestId("dispo-dnc")).toBeEnabled();
+    expect(screen.getByTestId("dispo-dnc")).toHaveAttribute("aria-pressed", "false");
+    confirmSpy.mockRestore();
+  });
+
+  it("offers Finish Do not call on a locked thread whose suppression did not finish", async () => {
+    const user = userEvent.setup();
+    setOutreachDispoMock.mockResolvedValueOnce({ ok: true });
+    const data = makeData({
+      contactId: "contact-prop-dnc-half",
+      propertyId: "prop-dnc-half",
+      isDncLocked: true,
+      outreachDispo: "dnc",
+      contactDoNotContact: false,
+      contactSmsOptedOut: false,
+    });
+    render(<InboxDetail data={data} assigneeEmails={{}} currentUserId="user-1" />);
+    expect(screen.getByTestId("messages-permanent-dnc-lock")).toBeInTheDocument();
+    expect(screen.queryByTestId("dispo-dnc")).toBeNull();
+    await user.click(screen.getByTestId("dnc-retry"));
+    expect(setOutreachDispoMock).toHaveBeenCalledWith("prop-dnc-half", "dnc");
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Do not call finished"));
+  });
+
+  it("does not offer Finish Do not call once suppression is complete", () => {
+    const data = makeData({
+      contactId: "contact-prop-dnc-done",
+      propertyId: "prop-dnc-done",
+      isDncLocked: true,
+      outreachDispo: "dnc",
+      contactSmsOptedOut: true,
+      smsConsentState: "opted_out",
+      drip: null,
+    });
+    render(<InboxDetail data={data} assigneeEmails={{}} currentUserId="user-1" />);
+    expect(screen.getByTestId("messages-permanent-dnc-lock")).toBeInTheDocument();
+    expect(screen.queryByTestId("dnc-retry")).toBeNull();
   });
 
   it("confirms a pending Sandra disposition and leaves the Sandra Dispo queue", async () => {
@@ -2201,7 +2264,7 @@ describe("<InboxDetail />", () => {
     ).toHaveTextContent("not the permanent organization-wide DNC lock");
     expect(screen.getByTestId("inline-reply-restricted")).toBeInTheDocument();
     expect(screen.getByTestId("dispo-follow-up")).toBeInTheDocument();
-    expect(screen.getByTestId("dispo-dnc-deferred")).not.toHaveClass(
+    expect(screen.getByTestId("dispo-dnc")).not.toHaveClass(
       "bg-red-50",
     );
     expect(

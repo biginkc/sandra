@@ -49,6 +49,8 @@ import { type InboxDetail as InboxDetailData } from "./inbox-detail-data";
 import { ResolveToPropertyDialog } from "./resolve-to-property-dialog";
 import { MessageStageChip } from "./stage-chip";
 import type { Database } from "@/lib/supabase/types";
+import { DncRetryNotice } from "@/components/leads/dnc-retry-notice";
+import { isDncSuppressionIncomplete } from "@/lib/leads/dnc-suppression";
 
 type Props = {
   data: InboxDetailData | null;
@@ -353,6 +355,17 @@ export function InboxDetail({
   const isSmsRestricted =
     data.contactDoNotContact || smsPresentation.smsRestricted;
   const isPermanentlyLocked = data.isDncLocked;
+  const dncRetryNeeded =
+    isPermanentlyLocked &&
+    Boolean(data.propertyId) &&
+    isDncSuppressionIncomplete({
+      outreachDispo: data.outreachDispo,
+      hasContact: Boolean(data.contactId),
+      contactBlocked: data.contactDoNotContact || data.contactSmsOptedOut,
+      smsConsentState: data.smsConsentState,
+      hasLiveDrip:
+        data.drip?.status === "active" || data.drip?.status === "paused",
+    });
   const canCall =
     Boolean(phoneHref) &&
     !isPermanentlyLocked &&
@@ -729,6 +742,9 @@ export function InboxDetail({
             messages remain visible, but outreach and record-changing controls
             have been removed.
           </p>
+          {dncRetryNeeded && data.propertyId ? (
+            <DncRetryNotice propertyId={data.propertyId} />
+          ) : null}
         </div>
       ) : data.smsSafetyReadFailed ? (
         <RestrictionNotice>
