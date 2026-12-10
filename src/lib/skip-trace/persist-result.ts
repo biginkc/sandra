@@ -47,6 +47,25 @@ export async function persistSkipTraceResult(
   orgId: string,
   result: SkipTraceResult,
 ): Promise<PersistOutcome> {
+  const first = await persistSkipTraceResultOnce(supabase, orgId, result);
+  if (first !== LOST_WRITE_RACE) return first;
+  // Someone (a person pressing "Make main number", or another writer) changed
+  // the contact between our read and our write. Nothing was written. Reload and
+  // recompute ONCE from the fresh contact with the same provider result.
+  const second = await persistSkipTraceResultOnce(supabase, orgId, result);
+  if (second !== LOST_WRITE_RACE) return second;
+  throw new Error(
+    "contact update failed: write was not confirmed (the contact's main number may have changed while the trace was saving; retry)",
+  );
+}
+
+const LOST_WRITE_RACE = Symbol("lost-write-race");
+
+async function persistSkipTraceResultOnce(
+  supabase: SupabaseClient<Database>,
+  orgId: string,
+  result: SkipTraceResult,
+): Promise<PersistOutcome | typeof LOST_WRITE_RACE> {
   const { data: property } = await supabase
     .from("properties")
     .select("id, org_id, homeowner_contact_id, is_dnc_locked")
@@ -222,7 +241,7 @@ export async function persistSkipTraceResult(
   const { data: currentContact, error: currentContactError } = await supabase
     .from("contacts")
     .select(
-      "phone_1, phone_1_type, phone_2, phone_2_type, phone_3, phone_3_type, email, first_name, last_name, do_not_contact",
+      "phone_1, phone_1_type, phone_2, phone_2_type, phone_3, phone_3_type, main_phone_e164, email, first_name, last_name, do_not_contact",
     )
     .eq("id", contactId)
     .eq("org_id", property.org_id)
@@ -331,11 +350,27 @@ export async function persistSkipTraceResult(
   // carries a landline in slot 1 would stay untextable even after the
   // trace finds a mobile. Types travel with their numbers through the
   // swap. Banned numbers (phone_1 unique conflicts) can't be promoted.
+  //
+  // A person's deliberate "Make main number" choice (contacts.main_phone_e164)
+  // wins: while phone_1 still holds that number it stays in slot 1 with its
+  // type, and the trace may only fill / re-order slots 2-3.
+  const pinnedMainPhone =
+    currentContact.main_phone_e164 &&
+    currentContact.phone_1 &&
+    normalizePhone(currentContact.phone_1) === currentContact.main_phone_e164
+      ? currentContact.main_phone_e164
+      : null;
   const finalizeSlots = (
     packed: (string | null)[],
   ): { numbers: (string | null)[]; types: PhoneLineType[] } => {
     const numbers = [...packed];
     const types = numbers.map((n, i) => typeForSlot(n, currentTypes[i]));
+    if (pinnedMainPhone) {
+      // Keep the chosen number and its type exactly as saved.
+      numbers[0] = currentContact.phone_1 ?? null;
+      types[0] = asLineType(currentContact.phone_1_type);
+      return { numbers, types };
+    }
     if (types[0] === "landline") {
       const j = numbers.findIndex(
         (n, i) => i > 0 && !!n && types[i] === "mobile" && !bannedPhones.has(n),
@@ -396,19 +431,28 @@ export async function persistSkipTraceResult(
   let updateConfirmed = false;
   let lastUpdateError = "";
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const { data: updatedContacts, error: updErr } = await supabase
+    // Compare-and-set on the phone_1 AND the main-number marker this run read:
+    // if a person (or any other writer) changed either since, nothing is
+    // written from this stale snapshot.
+    let guarded = supabase
       .from("contacts")
       .update(updates)
       .eq("id", contactId)
-      .eq("org_id", property.org_id)
-      .select("id");
+      .eq("org_id", property.org_id);
+    guarded =
+      currentContact.phone_1 === null
+        ? guarded.is("phone_1", null)
+        : guarded.eq("phone_1", currentContact.phone_1);
+    guarded =
+      currentContact.main_phone_e164 === null
+        ? guarded.is("main_phone_e164", null)
+        : guarded.eq("main_phone_e164", currentContact.main_phone_e164);
+    const { data: updatedContacts, error: updErr } = await guarded.select("id");
     if (!updErr && updatedContacts?.length === 1) {
       updateConfirmed = true;
       break;
     }
-    if (!updErr) {
-      throw new Error("contact update failed: write was not confirmed");
-    }
+    if (!updErr) return LOST_WRITE_RACE;
     lastUpdateError = updErr.message;
     if (isDncLockedError(updErr.message)) {
       return {

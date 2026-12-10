@@ -242,6 +242,10 @@ export function formatLeadEventSentence(
       return `Norma call finished — ${normaOutcomeLabel(readString(payload, "outcome"))}`;
     case "norma_call_reviewed":
       return `${actor} marked the Norma call reviewed`;
+    case "main_phone_changed":
+      return payload.added === true
+        ? `${actor} added a number and made it the main number`
+        : `${actor} changed the main number`;
     case "lead_created":
       return `${actor} created the lead`;
     case "qualified":

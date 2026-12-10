@@ -35,6 +35,15 @@ describe("Norma lead timeline events", () => {
     expect(screen.getByRole("button", { name: "Load Norma recordings" })).toBeInTheDocument();
   });
 
+  it("renders a main-number change without any phone number", () => {
+    const changed = event("main_phone_changed", { from_slot: 2, added: false, replaced_slot: null }, "user");
+    changed.actor_id = "u1";
+    expect(formatLeadEventSentence(changed, {}, "u1")).toBe("You changed the main number");
+    const added = event("main_phone_changed", { from_slot: null, added: true, replaced_slot: 3 }, "user");
+    added.actor_id = "u1";
+    expect(formatLeadEventSentence(added, {}, "u1")).toBe("You added a number and made it the main number");
+  });
+
   it("renders the outcome of a finished call in plain words", () => {
     const sentence = (outcome: string) =>
       formatLeadEventSentence(event("norma_call_completed", { outcome, request_id: REQUEST_ID }), {}, null);
