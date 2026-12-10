@@ -111,6 +111,25 @@ describe("<OutcomeBar />", () => {
       confirmSpy.mockRestore();
     });
 
+    it("keeps Do not call retryable after a committed failure, then locks after success", async () => {
+      const user = userEvent.setup();
+      const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+      setOutreachDispoMock.mockResolvedValueOnce({ ok: false, error: "consent write failed", committed: true });
+      renderBar();
+      await user.click(screen.getByTestId("dispo-dnc"));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith("consent write failed"));
+      expect(screen.getByTestId("dispo-dnc")).toBeEnabled();
+      expect(screen.getByTestId("dispo-dnc")).toHaveAttribute("aria-pressed", "true");
+
+      setOutreachDispoMock.mockResolvedValueOnce({ ok: true });
+      await user.click(screen.getByTestId("dispo-dnc"));
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(setOutreachDispoMock).toHaveBeenCalledTimes(2);
+      expect(setOutreachDispoMock).toHaveBeenLastCalledWith("prop-1", "dnc");
+      await waitFor(() => expect(screen.getByTestId("dispo-dnc")).toBeDisabled());
+      confirmSpy.mockRestore();
+    });
+
     it.each([
       ["dispo-wrong-number", "wrong_number"],
       ["dispo-not-interested", "not_interested"],

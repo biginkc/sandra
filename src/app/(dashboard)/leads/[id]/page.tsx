@@ -1,4 +1,6 @@
 import { LeadCompsSection } from "./lead-comps-section";
+import { DncRetryNotice } from "@/components/leads/dnc-retry-notice";
+import { isDncSuppressionIncomplete } from "@/lib/leads/dnc-suppression";
 import { LeadRepSmsComposer } from "./rep-sms-composer";
 import Link from "next/link";
 import { myLeadsHref } from "@/lib/my-leads/links";
@@ -27,6 +29,7 @@ import { createClient } from "@/lib/supabase/server";
 import { loadIntegrationPrefs } from "@/lib/integrations/prefs";
 import {
   computeConsentState,
+  getConsentStateStrict,
   type ConsentState,
 } from "@/lib/messaging/consent";
 import { isSmsPhoneSuppressed } from "@/lib/messaging/opt-out-phone";
@@ -255,10 +258,14 @@ export default async function LeadDetailPage({
   const requestNowMs = Date.now();
   if (lead.is_dnc_locked) {
     const lockedMode = lead.status === "prospect" ? "prospect" : "lead";
-    const { prevId, nextId } = await getPropertyNeighbors(id, lockedMode);
+    const [{ prevId, nextId }, dncRetryNeeded] = await Promise.all([
+      getPropertyNeighbors(id, lockedMode),
+      loadDncRetryNeeded(supabase, lead),
+    ]);
     return (
       <LockedDncPropertyDetail
         lead={lead}
+        dncRetryNeeded={dncRetryNeeded}
         prevId={prevId}
         nextId={nextId}
         mode={lockedMode}
@@ -1628,14 +1635,47 @@ function formatCurrency(value: number | null | undefined): string {
       }).format(value);
 }
 
+async function loadDncRetryNeeded(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  lead: DetailedLead,
+): Promise<boolean> {
+  const contactId = lead.homeowner_contact_id;
+  if (lead.outreach_dispo !== "dnc" || !contactId) return false;
+  const [consent, siblings] = await Promise.all([
+    getConsentStateStrict(supabase, contactId, "sms"),
+    supabase.from("properties").select("id").eq("homeowner_contact_id", contactId),
+  ]);
+  const propertyIds = (siblings.data ?? []).map((row) => row.id);
+  let hasLiveDrip = false;
+  if (propertyIds.length > 0) {
+    const { count } = await supabase
+      .from("sequence_enrollments")
+      .select("id", { count: "exact", head: true })
+      .in("property_id", propertyIds)
+      .in("status", ["active", "paused"]);
+    hasLiveDrip = (count ?? 0) > 0;
+  }
+  return isDncSuppressionIncomplete({
+    outreachDispo: lead.outreach_dispo,
+    hasContact: true,
+    contactBlocked: Boolean(
+      lead.homeowner?.do_not_contact || lead.homeowner?.sms_opted_out,
+    ),
+    smsConsentState: consent.ok ? consent.state : null,
+    hasLiveDrip,
+  });
+}
+
 function LockedDncPropertyDetail({
   lead,
+  dncRetryNeeded,
   prevId,
   nextId,
   mode,
   isAcquisitionMember,
 }: {
   lead: DetailedLead;
+  dncRetryNeeded: boolean;
   prevId: string | null;
   nextId: string | null;
   mode: "prospect" | "lead";
@@ -1731,6 +1771,7 @@ function LockedDncPropertyDetail({
           This record is permanently locked and read-only. Its historical
           pipeline stage is preserved for audit history.
         </p>
+        {dncRetryNeeded ? <DncRetryNotice propertyId={lead.id} /> : null}
       </div>
 
       <div className="flex flex-wrap gap-2">
