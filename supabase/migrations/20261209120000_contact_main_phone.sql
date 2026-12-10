@@ -37,17 +37,21 @@ comment on column public.contacts.main_phone_set_by is 'User id that set main_ph
 -- Clears the marker whenever the contact's phone_1 is no longer the marked number. Same normalizer as the
 -- contact_phone_numbers sync trigger. Named so it fires before the other contacts_* BEFORE triggers; it
 -- writes only the three marker columns, so none of their checks can be affected.
+-- SECURITY DEFINER because the normalizer's EXECUTE is revoked from authenticated: an org member editing a
+-- phone through the app must not fail inside this trigger. The normalizer is only called when a marker exists.
 create or replace function public.contacts_main_phone_marker_guard()
 returns trigger
 language plpgsql
+security definer
 set search_path = ''
 as $$
 begin
-  if new.main_phone_e164 is not null
-     and public.dialpad_cti_normalize_us_phone(new.phone_1) is distinct from new.main_phone_e164 then
-    new.main_phone_e164 := null;
-    new.main_phone_set_at := null;
-    new.main_phone_set_by := null;
+  if new.main_phone_e164 is not null then
+    if public.dialpad_cti_normalize_us_phone(new.phone_1) is distinct from new.main_phone_e164 then
+      new.main_phone_e164 := null;
+      new.main_phone_set_at := null;
+      new.main_phone_set_by := null;
+    end if;
   end if;
   return new;
 end;
@@ -62,7 +66,7 @@ create or replace function public.fn_set_contact_main_phone(
   p_org_id uuid,
   p_property_id uuid,
   p_e164 text,
-  p_replace_slot int,
+  p_replace_e164 text,
   p_actor uuid
 ) returns jsonb
 language plpgsql
@@ -80,6 +84,7 @@ declare
   v_is_new boolean;
   v_free int;
   v_replaced int;
+  v_replace_norm text;
   v_replaced_raw text;
   v_replaced_norm text;
   v_out_raw text[] := array[null, null, null];
@@ -96,14 +101,17 @@ begin
   if v_e164 is null or v_e164 !~ '^\+1[2-9][0-9]{9}$' then
     raise exception 'MAIN_PHONE_INVALID_NUMBER: expected a US phone number' using errcode = 'P0001';
   end if;
-  if p_replace_slot is not null and p_replace_slot not between 1 and 3 then
-    raise exception 'MAIN_PHONE_INVALID_SLOT: replace slot must be 1, 2 or 3' using errcode = 'P0001';
-  end if;
   if not public.dialpad_cti_member_is_active(p_org_id, p_actor) then
     raise exception 'MAIN_PHONE_NOT_MEMBER: actor is not an active member of this organization' using errcode = 'P0001';
   end if;
 
-  -- a. the property's homeowner contact in this org. Lock order matches the DNC code: contact first.
+  -- Same shared write barrier every other DNC-aware writer takes, before any row lock.
+  perform pg_catalog.pg_advisory_xact_lock_shared(
+    pg_catalog.hashtextextended('switchboard-global-dnc-write-barrier-v1', 0)
+  );
+
+  -- a. the property's homeowner contact in this org. Lock order matches the DNC code: barrier, contact row,
+  -- then the property row (contacts_propagate_true_dnc_lock locks contact first, then linked properties).
   select p.homeowner_contact_id as contact_id, p.is_training, p.is_dnc_locked, p.deleted_at
     into v_prop
   from public.properties p
@@ -120,11 +128,14 @@ begin
     raise exception 'MAIN_PHONE_NO_HOMEOWNER: this lead has no homeowner contact' using errcode = 'P0001';
   end if;
 
-  -- Re-read the property flags now that the contact is locked.
+  -- Lock the property row too and re-read it: a homeowner reassignment (an UPDATE of the property) that
+  -- committed first is seen here, and one in flight makes this wait for it. NO KEY UPDATE is the lock the
+  -- existing DNC propagation code takes on properties.
   select p.is_training, p.is_dnc_locked, p.deleted_at, p.homeowner_contact_id as contact_id
     into v_prop
   from public.properties p
-  where p.id = p_property_id and p.org_id = p_org_id;
+  where p.id = p_property_id and p.org_id = p_org_id
+  for no key update;
   if not found or v_prop.deleted_at is not null or v_prop.contact_id is distinct from v_contact.id then
     raise exception 'MAIN_PHONE_NO_HOMEOWNER: this lead has no homeowner contact' using errcode = 'P0001';
   end if;
@@ -170,7 +181,7 @@ begin
   end if;
 
   -- The number is another contact's primary phone in this org (contacts_phone_1_key).
-  if v_pos is distinct from 1 and (
+  if v_raw[1] is distinct from v_e164 and (
     exists (
       select 1 from public.contacts o
       where o.org_id = p_org_id and o.id <> v_contact.id and o.phone_1 = v_e164
@@ -185,7 +196,7 @@ begin
   end if;
 
   -- All three slots full and the number is new: the caller must say which one to replace.
-  -- (A replace slot sent when nothing needs replacing is ignored: nothing is dropped.)
+  -- (A number to replace sent when nothing needs replacing is ignored: nothing is dropped.)
   v_replaced := null;
   if v_is_new then
     v_free := 0;
@@ -193,10 +204,22 @@ begin
       if v_raw[v_i] is null then v_free := v_free + 1; end if;
     end loop;
     if v_free = 0 then
-      if p_replace_slot is null then
+      -- The caller names the NUMBER to replace; it must still be one of the saved numbers (checked under the lock).
+      v_replace_norm := public.dialpad_cti_normalize_us_phone(p_replace_e164);
+      if p_replace_e164 is null then
         raise exception 'MAIN_PHONE_SLOTS_FULL: all three numbers are saved; choose one to replace' using errcode = 'P0001';
       end if;
-      v_replaced := p_replace_slot;
+      v_replaced := null;
+      for v_i in 1..3 loop
+        if (v_norm[v_i] is not null and v_norm[v_i] = v_replace_norm)
+           or v_raw[v_i] = nullif(btrim(coalesce(p_replace_e164, '')), '') then
+          v_replaced := v_i;
+          exit;
+        end if;
+      end loop;
+      if v_replaced is null then
+        raise exception 'MAIN_PHONE_REPLACE_STALE: the saved numbers changed; check them and try again' using errcode = 'P0001';
+      end if;
       v_replaced_raw := v_raw[v_replaced];
       v_replaced_norm := v_norm[v_replaced];
       if exists (
@@ -213,11 +236,12 @@ begin
   end if;
 
   -- d. new slot list: chosen number first, the others after it in their existing order.
+  -- The chosen number is always written as normalized E.164, so (org_id, phone_1) uniqueness protects
+  -- concurrent promotions of the same number. The other slots keep their saved text.
+  v_chosen_raw := v_e164;
   if v_is_new then
-    v_chosen_raw := v_e164;
     v_chosen_type := 'mobile';
   else
-    v_chosen_raw := v_raw[v_pos];
     v_chosen_type := case when v_type[v_pos] in ('mobile', 'landline') then v_type[v_pos] else 'mobile' end;
   end if;
   v_out_raw[1] := v_chosen_raw;
@@ -266,11 +290,11 @@ begin
 end;
 $$;
 
-revoke all on function public.fn_set_contact_main_phone(uuid, uuid, text, int, uuid)
+revoke all on function public.fn_set_contact_main_phone(uuid, uuid, text, text, uuid)
   from public, anon, authenticated;
-grant execute on function public.fn_set_contact_main_phone(uuid, uuid, text, int, uuid) to service_role;
+grant execute on function public.fn_set_contact_main_phone(uuid, uuid, text, text, uuid) to service_role;
 
-comment on function public.fn_set_contact_main_phone(uuid, uuid, text, int, uuid) is
+comment on function public.fn_set_contact_main_phone(uuid, uuid, text, text, uuid) is
   'Makes one of a homeowner''s numbers the main number (phone_1 plus a deliberate-choice marker), or adds a new one and makes it main. Service role only. Refusals are P0001 errors whose message starts with a MAIN_PHONE_* code.';
 
 commit;

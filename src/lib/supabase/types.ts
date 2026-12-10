@@ -7214,7 +7214,7 @@ export type Database = {
       fn_norma_mark_dispatch_unknown: { Args: { p_request_id: string; p_reason: string; p_expected_attempt?: number }; Returns: string }
       fn_norma_mark_needs_review: { Args: { p_request_id: string; p_reason: string; p_expected_attempt?: number }; Returns: string }
       fn_norma_complete_call: { Args: { p_request_id: string; p_call_id: string; p_outcome: string; p_payload?: Json }; Returns: Json }
-      fn_set_contact_main_phone: { Args: { p_org_id: string; p_property_id: string; p_e164: string; p_replace_slot: number | null; p_actor: string }; Returns: Json }
+      fn_set_contact_main_phone: { Args: { p_org_id: string; p_property_id: string; p_e164: string; p_replace_e164: string | null; p_actor: string }; Returns: Json }
       fn_norma_mark_reviewed: { Args: { p_request_id: string; p_property_id: string; p_user_id: string }; Returns: Json }
       fn_norma_upgrade_pauses_for_reply: { Args: { p_property_id: string; p_reason: string }; Returns: number }
       sweep_resume_call_in_progress: { Args: { p_enrollment_ids: string[]; p_resume_at: string }; Returns: number }
