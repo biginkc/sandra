@@ -47,6 +47,25 @@ export async function persistSkipTraceResult(
   orgId: string,
   result: SkipTraceResult,
 ): Promise<PersistOutcome> {
+  const first = await persistSkipTraceResultOnce(supabase, orgId, result);
+  if (first !== LOST_WRITE_RACE) return first;
+  // Someone (a person pressing "Make main number", or another writer) changed
+  // the contact between our read and our write. Nothing was written. Reload and
+  // recompute ONCE from the fresh contact with the same provider result.
+  const second = await persistSkipTraceResultOnce(supabase, orgId, result);
+  if (second !== LOST_WRITE_RACE) return second;
+  throw new Error(
+    "contact update failed: write was not confirmed (the contact's main number may have changed while the trace was saving; retry)",
+  );
+}
+
+const LOST_WRITE_RACE = Symbol("lost-write-race");
+
+async function persistSkipTraceResultOnce(
+  supabase: SupabaseClient<Database>,
+  orgId: string,
+  result: SkipTraceResult,
+): Promise<PersistOutcome | typeof LOST_WRITE_RACE> {
   const { data: property } = await supabase
     .from("properties")
     .select("id, org_id, homeowner_contact_id, is_dnc_locked")
@@ -412,9 +431,9 @@ export async function persistSkipTraceResult(
   let updateConfirmed = false;
   let lastUpdateError = "";
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    // Compare-and-set on the phone_1 this run read: if a person (or any other
-    // writer) changed the main number since, nothing is written from this
-    // stale snapshot.
+    // Compare-and-set on the phone_1 AND the main-number marker this run read:
+    // if a person (or any other writer) changed either since, nothing is
+    // written from this stale snapshot.
     let guarded = supabase
       .from("contacts")
       .update(updates)
@@ -424,16 +443,16 @@ export async function persistSkipTraceResult(
       currentContact.phone_1 === null
         ? guarded.is("phone_1", null)
         : guarded.eq("phone_1", currentContact.phone_1);
+    guarded =
+      currentContact.main_phone_e164 === null
+        ? guarded.is("main_phone_e164", null)
+        : guarded.eq("main_phone_e164", currentContact.main_phone_e164);
     const { data: updatedContacts, error: updErr } = await guarded.select("id");
     if (!updErr && updatedContacts?.length === 1) {
       updateConfirmed = true;
       break;
     }
-    if (!updErr) {
-      throw new Error(
-        "contact update failed: write was not confirmed (the contact's main number may have changed while the trace was saving; retry)",
-      );
-    }
+    if (!updErr) return LOST_WRITE_RACE;
     lastUpdateError = updErr.message;
     if (isDncLockedError(updErr.message)) {
       return {

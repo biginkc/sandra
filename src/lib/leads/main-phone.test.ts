@@ -48,13 +48,13 @@ function run(
     session?: ReturnType<typeof sessionClient>;
     admin?: ReturnType<typeof adminClient>;
     number?: string;
-    replaceSlot?: number | null;
+    replaceNumber?: string | null;
     propertyId?: string;
   } = {},
 ) {
   const admin = opts.admin ?? adminClient({ data: { changed: true, from_slot: 2, added: false, replaced_slot: null } });
   const session = opts.session ?? sessionClient(property);
-  const promise = setMainPhoneCore(opts.propertyId ?? PROPERTY, opts.number ?? NUMBER, opts.replaceSlot ?? null, {
+  const promise = setMainPhoneCore(opts.propertyId ?? PROPERTY, opts.number ?? NUMBER, opts.replaceNumber ?? null, {
     getUserId: async () => (opts.userId === undefined ? USER : opts.userId),
     sessionClient: session as never,
     adminClient: admin as never,
@@ -65,14 +65,14 @@ function run(
 beforeEach(() => vi.clearAllMocks());
 
 describe("setMainPhoneCore", () => {
-  it("calls the database function with the session user, the lead's org, and nothing from the caller but the number and slot", async () => {
-    const { promise, admin } = run({ replaceSlot: 2 });
+  it("calls the database function with the session user, the lead's org, and nothing from the caller but the number and the number to replace", async () => {
+    const { promise, admin } = run({ replaceNumber: "+18165550103" });
     await expect(promise).resolves.toMatchObject({ ok: true, changed: true, fromSlot: 2, added: false });
     expect(admin.rpc).toHaveBeenCalledWith("fn_set_contact_main_phone", {
       p_org_id: ORG,
       p_property_id: PROPERTY,
       p_e164: NUMBER,
-      p_replace_slot: 2,
+      p_replace_e164: "+18165550103",
       p_actor: USER,
     });
   });
@@ -119,14 +119,14 @@ describe("setMainPhoneCore", () => {
     await expect(run({ propertyId: "not-a-uuid" }).promise).resolves.toEqual({ ok: false, code: "not_found" });
   });
 
-  it("rejects an empty, oversized or bad-slot request without a database call", async () => {
+  it("rejects an empty or oversized number, or a blank number to replace, without a database call", async () => {
     for (const number of ["", "   ", "1".repeat(41)]) {
       const { promise, admin } = run({ number });
       await expect(promise).resolves.toEqual({ ok: false, code: "INVALID_NUMBER" });
       expect(admin.rpc).not.toHaveBeenCalled();
     }
-    const { promise, admin } = run({ replaceSlot: 4 });
-    await expect(promise).resolves.toEqual({ ok: false, code: "INVALID_SLOT" });
+    const { promise, admin } = run({ replaceNumber: "   " });
+    await expect(promise).resolves.toEqual({ ok: false, code: "REPLACE_STALE" });
     expect(admin.rpc).not.toHaveBeenCalled();
   });
 

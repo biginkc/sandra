@@ -222,6 +222,53 @@ describe("phone update respects a chosen main number", () => {
     expect(result.kind).toBe("updated");
     expect(update.is).toHaveBeenCalledWith("main_phone_e164", null);
   });
+
+  it("when a main number existed at read time, the write only lands while the marker is still that number", async () => {
+    const update = updateResult([{ id: "contact-1" }]);
+    const calls = [readResult({ do_not_contact: false, main_phone_e164: MAIN }), update];
+    const result = await buildPhonesOp("homeowner").apply(
+      { supabase: { from: vi.fn(() => calls.shift()) } as never, userId: null },
+      row("(816) 555-0102"),
+      { dryRun: false },
+    );
+    expect(result.kind).toBe("updated");
+    expect(update.eq).toHaveBeenCalledWith("main_phone_e164", MAIN);
+    expect(update.is).not.toHaveBeenCalledWith("main_phone_e164", null);
+  });
+
+  it("when the marker changed between the read and the write, the row is not written and is reported like any lost race", async () => {
+    // The guarded write matches zero rows because the marker no longer equals what was read.
+    const update = updateResult([]);
+    const calls = [readResult({ do_not_contact: false, main_phone_e164: MAIN }), update];
+    const result = await buildPhonesOp("homeowner").apply(
+      { supabase: { from: vi.fn(() => calls.shift()) } as never, userId: null },
+      row("(816) 555-0102"),
+      { dryRun: false },
+    );
+    expect(update.eq).toHaveBeenCalledWith("main_phone_e164", MAIN);
+    expect(result).toMatchObject({
+      kind: "rejected",
+      reason: "db-error",
+      detail: "Phone update affected 0 contacts; expected exactly one.",
+    });
+  });
+
+  it("a row that leaves phone_1 alone does not take the marker guard", async () => {
+    const update = updateResult([{ id: "contact-1" }]);
+    const calls = [readResult({ do_not_contact: false, main_phone_e164: MAIN }), update];
+    const result = await buildPhonesOp("homeowner").apply(
+      { supabase: { from: vi.fn(() => calls.shift()) } as never, userId: null },
+      {
+        rowIndex: 8,
+        parsedRow: { Address: "1 Main St", "Phone 1": "", "Phone 2": "8165550105", "Phone 2 Type": "Mobile" },
+        property,
+      },
+      { dryRun: false },
+    );
+    expect(result.kind).toBe("updated");
+    expect(update.eq).not.toHaveBeenCalledWith("main_phone_e164", MAIN);
+    expect(update.is).not.toHaveBeenCalledWith("main_phone_e164", null);
+  });
 });
 
 function readResult(

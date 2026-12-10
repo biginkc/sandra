@@ -278,10 +278,13 @@ export function buildPhonesOp(role: Role): SubOperationModule {
           .update(writeUpdate)
           .eq("id", contactId)
           .eq("org_id", property.org_id);
-        // Only write phone_1 over a contact that still has no chosen main
-        // number: a choice made after the read above must not be undone.
-        if (rowChangesPhone1 && !mainPhone) {
-          write = write.is("main_phone_e164", null);
+        // A row that writes phone_1 lands only if the main-number marker is
+        // still exactly what this run read (none, or the same chosen number):
+        // a choice made, or changed, after the read above must not be undone.
+        if (rowChangesPhone1) {
+          write = mainPhone
+            ? write.eq("main_phone_e164", mainPhone)
+            : write.is("main_phone_e164", null);
         }
         const { data: updatedContacts, error } = await write.select("id");
         if (error) {

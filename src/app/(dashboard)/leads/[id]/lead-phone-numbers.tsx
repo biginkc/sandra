@@ -7,7 +7,7 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { isMarkedMainPhone, mainPhoneErrorText } from "@/lib/leads/main-phone";
+import { isMarkedMainPhone, mainPhoneErrorText } from "@/lib/leads/main-phone-shared";
 import { formatPhoneDisplay } from "@/lib/phone-format";
 
 import { setMainPhone } from "./main-phone-actions";
@@ -32,18 +32,18 @@ export function LeadPhoneNumbers({ propertyId, numbers, mainPhoneE164, disabled 
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [newNumber, setNewNumber] = useState("");
-  const [replaceSlot, setReplaceSlot] = useState("");
+  const [replaceNumber, setReplaceNumber] = useState("");
   const [notice, setNotice] = useState<{ tone: "success" | "error"; text: string } | null>(null);
 
   const full = numbers.length >= 3;
   const busy = pending || disabled;
 
-  function save(number: string, slotToReplace: number | null, after?: () => void) {
+  function save(number: string, numberToReplace: string | null, after?: () => void) {
     if (busy) return;
     startTransition(async () => {
       let result;
       try {
-        result = await setMainPhone(propertyId, number, slotToReplace);
+        result = await setMainPhone(propertyId, number, numberToReplace);
       } catch {
         result = { ok: false, code: "error" } as const;
       }
@@ -62,7 +62,9 @@ export function LeadPhoneNumbers({ propertyId, numbers, mainPhoneE164, disabled 
         setNotice({ tone: "error", text });
         toast.error(text);
         // The page may be out of date (a slot filled or freed): re-read it.
-        if (result.code === "SLOTS_FULL" || result.code === "not_found") router.refresh();
+        if (result.code === "SLOTS_FULL" || result.code === "REPLACE_STALE" || result.code === "not_found") {
+          router.refresh();
+        }
       }
     });
   }
@@ -70,13 +72,13 @@ export function LeadPhoneNumbers({ propertyId, numbers, mainPhoneE164, disabled 
   function addNumber() {
     const typed = newNumber.trim();
     if (!typed) return;
-    if (full && !replaceSlot) {
+    if (full && !replaceNumber) {
       setNotice({ tone: "error", text: mainPhoneErrorText("SLOTS_FULL") });
       return;
     }
-    save(typed, full ? Number(replaceSlot) : null, () => {
+    save(typed, full ? replaceNumber : null, () => {
       setNewNumber("");
-      setReplaceSlot("");
+      setReplaceNumber("");
     });
   }
 
@@ -156,8 +158,8 @@ export function LeadPhoneNumbers({ propertyId, numbers, mainPhoneE164, disabled 
           <label className="flex min-w-0 flex-col gap-1 text-xs">
             <span className="text-muted-foreground">Three numbers are saved. Which one should this replace?</span>
             <select
-              value={replaceSlot}
-              onChange={(event) => setReplaceSlot(event.target.value)}
+              value={replaceNumber}
+              onChange={(event) => setReplaceNumber(event.target.value)}
               required
               disabled={busy}
               className="border-input bg-background h-8 min-w-0 rounded-lg border px-2 text-sm"
@@ -165,7 +167,7 @@ export function LeadPhoneNumbers({ propertyId, numbers, mainPhoneE164, disabled 
             >
               <option value="">Choose a number to replace</option>
               {numbers.map((entry) => (
-                <option key={entry.slot} value={entry.slot}>
+                <option key={entry.slot} value={entry.phone}>
                   {formatPhoneDisplay(entry.phone)}
                 </option>
               ))}

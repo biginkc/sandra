@@ -92,7 +92,7 @@ describe("LeadPhoneNumbers", () => {
     await waitFor(() => expect(input.value).toBe(""));
   });
 
-  it("with three numbers saved, Add number requires choosing which to replace and sends that slot", async () => {
+  it("with three numbers saved, Add number requires choosing which to replace and sends that number", async () => {
     renderBlock([A, B, C], "+18165550101");
     const select = screen.getByTestId("lead-replace-number-select") as HTMLSelectElement;
     expect(select.required).toBe(true);
@@ -101,9 +101,19 @@ describe("LeadPhoneNumbers", () => {
     // The required select blocks the submit: nothing is sent until a number to replace is chosen.
     expect(mocks.setMainPhone).not.toHaveBeenCalled();
 
-    fireEvent.change(select, { target: { value: "3" } });
+    fireEvent.change(select, { target: { value: C.phone } });
     fireEvent.click(screen.getByTestId("lead-add-number-submit"));
-    await waitFor(() => expect(mocks.setMainPhone).toHaveBeenCalledWith("p1", "8165550199", 3));
+    await waitFor(() => expect(mocks.setMainPhone).toHaveBeenCalledWith("p1", "8165550199", C.phone));
+  });
+
+  it("a stale replacement is explained in plain words and the page is refreshed", async () => {
+    mocks.setMainPhone.mockResolvedValue({ ok: false, code: "REPLACE_STALE" });
+    renderBlock([A, B, C], "+18165550101");
+    fireEvent.change(screen.getByTestId("lead-add-number-input"), { target: { value: "8165550199" } });
+    fireEvent.change(screen.getByTestId("lead-replace-number-select"), { target: { value: B.phone } });
+    fireEvent.click(screen.getByTestId("lead-add-number-submit"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The saved numbers changed. Check them and try again.");
+    expect(mocks.refresh).toHaveBeenCalled();
   });
 
   it("an 'already main' answer is reported, not dressed up as a change", async () => {
