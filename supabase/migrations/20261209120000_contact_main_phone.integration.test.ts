@@ -521,12 +521,12 @@ describe("concurrency (two real connections, committed data)", () => {
     throw new Error("the call never blocked on a lock");
   }
 
-  async function startCall(f: Fixture, c: Client, number: string) {
+  async function startCall(f: Fixture, c: Client, number: string, property = f.property) {
     await c.query("begin");
     await c.query("set local role service_role");
     const pid = (await c.query("select pg_backend_pid() as pid")).rows[0].pid as number;
     const result = c
-      .query("select public.fn_set_contact_main_phone($1,$2,$3,null,$4) as v", [f.org, f.property, number, f.actor])
+      .query("select public.fn_set_contact_main_phone($1,$2,$3,null,$4) as v", [f.org, property, number, f.actor])
       .then(
         (r) => ({ ok: true as const, v: r.rows[0].v }),
         (e: Error) => ({ ok: false as const, message: e.message }),
@@ -599,6 +599,35 @@ describe("concurrency (two real connections, committed data)", () => {
     }
   });
 
+  it("with two linked properties, selecting the higher id waits for a holder of the lower id without deadlocking", async () => {
+    const f = await committedFixture();
+    let other = randomUUID();
+    while (other === f.property) other = randomUUID();
+    await db.query(
+      "insert into public.properties(id,org_id,address,city,state,homeowner_contact_id,status) values ($1,$2,'2 Race Way','Kansas City','MO',$3,'new_lead')",
+      [other, f.org, f.contactX],
+    );
+    const [low, high] = [f.property, other].sort();
+    const holder = await connect();
+    const caller = await connect();
+    try {
+      await holder.query("begin");
+      await holder.query("select 1 from public.properties where id = $1 for no key update", [low]);
+      const call = await startCall(f, caller, "+18165550202", high);
+      await waitUntilBlocked(call.pid);
+      // The call must be waiting for the LOWER id while holding nothing on the higher one, so the other session can
+      // take it too. (Locking the selected property first would hold `high` here and this would be a deadlock.)
+      await holder.query("select 1 from public.properties where id = $1 for no key update nowait", [high]);
+      await holder.query("commit");
+      const outcome = await call.result;
+      expect(outcome).toMatchObject({ ok: true, v: { changed: true } });
+      await caller.query("commit");
+    } finally {
+      await holder.end();
+      await caller.end();
+    }
+  });
+
   it("takes the shared global-DNC write barrier first: an exclusive holder makes it wait, then it succeeds", async () => {
     const f = await committedFixture();
     const holder = await connect();
@@ -608,6 +637,10 @@ describe("concurrency (two real connections, committed data)", () => {
       await holder.query(`select pg_catalog.pg_advisory_xact_lock(${BARRIER})`);
       const call = await startCall(f, caller, "+18165550202");
       await waitUntilBlocked(call.pid);
+      // Blocked on the barrier means the function holds NO row locks yet: the holder can take the contact row
+      // and the property row with NOWAIT. If the barrier were taken after the contact lock, this would fail (55P03).
+      await holder.query("select 1 from public.contacts where id = $1 for update nowait", [f.contactX]);
+      await holder.query("select 1 from public.properties where id = $1 for no key update nowait", [f.property]);
       await holder.query("commit");
       const outcome = await call.result;
       expect(outcome).toMatchObject({ ok: true, v: { changed: true } });

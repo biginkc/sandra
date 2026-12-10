@@ -111,7 +111,7 @@ begin
   );
 
   -- a. the property's homeowner contact in this org. Lock order matches the DNC code: barrier, contact row,
-  -- then the property row (contacts_propagate_true_dnc_lock locks contact first, then linked properties).
+  -- then every linked property in id order (the DNC guards lock the contact first, then linked properties by id).
   select p.homeowner_contact_id as contact_id, p.is_training, p.is_dnc_locked, p.deleted_at
     into v_prop
   from public.properties p
@@ -128,14 +128,21 @@ begin
     raise exception 'MAIN_PHONE_NO_HOMEOWNER: this lead has no homeowner contact' using errcode = 'P0001';
   end if;
 
-  -- Lock the property row too and re-read it: a homeowner reassignment (an UPDATE of the property) that
-  -- committed first is seen here, and one in flight makes this wait for it. NO KEY UPDATE is the lock the
-  -- existing DNC propagation code takes on properties.
+  -- Lock EVERY property linked to this contact, in ascending id order, in one statement: the same predicate,
+  -- order and lock mode reject_locked_property_contact_mutation uses when the contact UPDATE below fires it.
+  -- Locking only the selected property first could deadlock against a writer holding a lower-id linked
+  -- property. Then re-read the selected one: a homeowner reassignment that committed first is seen here
+  -- (it is no longer linked to this contact), and one in flight made the lock wait.
+  perform 1
+  from public.properties lp
+  where lp.homeowner_contact_id = v_contact.id and lp.org_id = p_org_id
+  order by lp.id
+  for no key update;
+
   select p.is_training, p.is_dnc_locked, p.deleted_at, p.homeowner_contact_id as contact_id
     into v_prop
   from public.properties p
-  where p.id = p_property_id and p.org_id = p_org_id
-  for no key update;
+  where p.id = p_property_id and p.org_id = p_org_id;
   if not found or v_prop.deleted_at is not null or v_prop.contact_id is distinct from v_contact.id then
     raise exception 'MAIN_PHONE_NO_HOMEOWNER: this lead has no homeowner contact' using errcode = 'P0001';
   end if;
