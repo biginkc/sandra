@@ -101,6 +101,23 @@ released number is resold (the app says released numbers "go back to Buy Numbers
 long `PENDING` lasts; per-number limits. Sendillo's Terms list "snowshoeing" as
 prohibited. §12 decision 3.
 
+**Sendillo support — what they told Jarrad** (his WhatsApp chat; the copy read ends
+2026-09-17, anything later is unread). Relayed by the parent session, not seen here.
+- 2026-06-11, asked about 10,000 texts and extra numbers: "There are no carrier blocks.
+  You can send as many messages as you want. One number is plenty for 10,000 messages."
+  They also pointed to their carrier lookup tool.
+- 2026-07-02, when he thought carriers were blocking him: "Change number / Rephrase your
+  message"; delivery was good and a few messages were pending receipts because of
+  T-Mobile — "remember its 2k per day", "Rest no network have limit", "Meanwhile u can
+  buy 2-3 new numbers as well", pending messages "get delivered next day" if the
+  T-Mobile bucket is not used that day.
+- **Not in that copy:** any advice to switch numbers a couple of times a month, or to
+  rest a number so it cools off. The rotation cadence is Jarrad's recollection and is
+  not confirmed in writing (§12 decision 3).
+- **Known constraint: T-Mobile 2,000 texts a day.** It is a daily volume cap, likely per
+  registered campaign or brand rather than per number (unverified). All four BMH numbers
+  sit on one Sendillo campaign, so adding or rotating numbers may not raise it.
+
 **Production (dated observation).**
 - `sms_sender_settings` 0 rows, `sms_sender_assignments` 0 rows; `campaign_sender_numbers`
   279 rows (PR #971 backfill + mirror trigger). `organizations.sendillo_brand_name` null.
@@ -319,8 +336,10 @@ follow-ups on it.
 **Jarrad's decision (2026-12-24, relayed):** a rotated-out number is never released. It
 is only paused for new campaign sends so it can cool off with the carriers, and it can
 be rotated back in later. His stated purpose is carrier cool-off. Still open and his to
-confirm with Sendillo: nothing public from Sendillo recommends rotating, and their Terms
-prohibit "snowshoeing" (§2, §12 decision 3). Note that a resting number is not silent:
+confirm with Sendillo: nothing public from Sendillo recommends rotating, their Terms
+prohibit "snowshoeing", and the support chat read so far says "change number" once and
+"buy 2-3 new numbers" but nothing about a rotation schedule or cool-off (§2, §12
+decision 3). Note that a resting number is not silent:
 replies and follow-ups to its existing sellers keep going out from it.
 
 ### 6.2 Runbook (per swap; no engineering)
@@ -640,8 +659,10 @@ Rotation needs none of the above steps per swap; it is §6.2 once PR B is on.
    [accept for now].
 2. When a seller has been texted from two numbers, follow-ups use the one last actually
    sent from [yes].
-3. Rotation: confirm with Sendillo what they recommended and why; nothing public says to
-   rotate, and their Terms prohibit "snowshoeing" [Jarrad asks Sendillo].
+3. Rotation: confirm with Sendillo, in writing, the "couple of times a month" cadence
+   and the cool-off idea. Nothing public says to rotate, their Terms prohibit
+   "snowshoeing", and the support chat read so far does not contain it. Also ask whether
+   the T-Mobile 2,000/day cap is per number or per campaign [Jarrad asks Sendillo].
 4. Old numbers after a swap — **decided 2026-12-24: keep them, never release; paused
    for new campaign sends only, and can be rotated back in.** Still open: the one August
    test phone staying on the other-brand `+18162939379` [accept].
@@ -696,3 +717,7 @@ unlikely timing cases that are recorded rather than designed for.
 numbers are kept, paused for new campaign sends, and can return; purpose noted as
 carrier cool-off beside the open Sendillo question. No behaviour described in the
 approved plan changed.
+
+**v4.2 (wording only).** Added what Sendillo support told Jarrad (June and July 2026),
+that the rotation cadence is unconfirmed in writing, and the T-Mobile 2,000/day cap as a
+known constraint. No behaviour changed.
