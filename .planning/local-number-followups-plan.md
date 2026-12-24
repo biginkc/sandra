@@ -316,6 +316,13 @@ being chosen for campaigns but stays on the account ("resting") so sellers alrea
 texted from it keep one number: their replies still arrive on it, and §4 keeps their
 follow-ups on it.
 
+**Jarrad's decision (2026-12-24, relayed):** a rotated-out number is never released. It
+is only paused for new campaign sends so it can cool off with the carriers, and it can
+be rotated back in later. His stated purpose is carrier cool-off. Still open and his to
+confirm with Sendillo: nothing public from Sendillo recommends rotating, and their Terms
+prohibit "snowshoeing" (§2, §12 decision 3). Note that a resting number is not silent:
+replies and follow-ups to its existing sellers keep going out from it.
+
 ### 6.2 Runbook (per swap; no engineering)
 1. **Buy and attach in Sendillo** (Jarrad; spend). Attaching to campaign 62 put every
    number on it to `messagingStatus` Inactive for a few minutes today (PR #971 measured
@@ -332,7 +339,11 @@ follow-ups on it.
    (36 queued rows in total), so a swap is "next campaign uses the new number"; the
    remainder of an unfinished list goes into a new campaign (campaign defaults already
    skip contacted sellers).
-4. **Rest the old number.** Stop selecting it. Do not free it up or release it.
+4. **Rest the old number.** Stop selecting it for new campaigns. Do not free it up or
+   release it.
+4a. **Rotate a rested number back in.** Check its catalog row is still sendable (step 2),
+   then select it for the next new campaign. Nothing else changes: its existing sellers
+   never left it.
 5. If the KC primary itself rotates, `SENDILLO_FROM_NUMBER` in Vercel is updated to the
    new KC number (it only decides campaign-less first texts to never-texted sellers).
 
@@ -342,7 +353,10 @@ follow-ups on it.
 - Texts the old number after it is resting: arrives and threads normally.
 - First texted after the swap: new number.
 
-### 6.4 Retiring an old number for good — options
+### 6.4 Retiring an old number for good — options (not chosen)
+
+Jarrad's decision is option a without the release: numbers are kept. Options b and c
+and the release inventory are recorded only in case that changes.
 
 | Option | What happens | Cost / risk |
 |---|---|---|
@@ -628,9 +642,9 @@ Rotation needs none of the above steps per swap; it is §6.2 once PR B is on.
    sent from [yes].
 3. Rotation: confirm with Sendillo what they recommended and why; nothing public says to
    rotate, and their Terms prohibit "snowshoeing" [Jarrad asks Sendillo].
-4. Old numbers after a swap: keep them resting so sellers keep one number; release only
-   after a quiet period he sets [keep; 90 days quiet]. Same default covers the one
-   August test phone staying on `+18162939379`.
+4. Old numbers after a swap — **decided 2026-12-24: keep them, never release; paused
+   for new campaign sends only, and can be rotated back in.** Still open: the one August
+   test phone staying on the other-brand `+18162939379` [accept].
 5. Buying and attaching numbers stays manual in Sendillo; Sandra gets no spend button
    [manual]. Build the optional resting marker + numbers panel (PR C) [no, until the
    number count makes it worth it].
@@ -677,3 +691,8 @@ flag-on row, and the audit sorts rows into consistent / wrong / reconcile. 2. Re
 recovery never suggests a manual text beside a live retry; uncertain and accepted
 outcomes stay reconciliation-only. Added a short "Known edge cases" list (§9) for
 unlikely timing cases that are recorded rather than designed for.
+
+**v4.1 (wording only, after approval).** Recorded Jarrad's rotation decision: rotated-out
+numbers are kept, paused for new campaign sends, and can return; purpose noted as
+carrier cool-off beside the open Sendillo question. No behaviour described in the
+approved plan changed.
