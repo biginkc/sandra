@@ -1,6 +1,8 @@
 # Local-number follow-ups and number rotation — plan (v4)
 
-Date: 2026-12-24. Status: **plan only, build not authorized.** Code refs are `origin/main`
+Date: 2026-12-24. Status: **plan only, build not authorized.** Codex (gpt-6-astra) round 4:
+`APPROVE_PLAN: YES`, `BLOCKING: 0` @ `f41b8676c`; the one non-blocking note from that
+round is folded in after it (§4.2 last sentence before "Sender selected"). Code refs are `origin/main`
 @ `45d8a5d7e`. v3 answers Codex (gpt-6-astra) rounds 1 (5 blocking), 2 (4) and 3 (2) and adds
 Jarrad's rotation requirement; see §13.
 
@@ -235,8 +237,10 @@ today's. Cost when the step runs: the catalog read that exists today
 (`delivery.ts:354`, shared with the gate) plus one indexed `messages` read.
 
 The lookup-failure error text always starts with the fixed prefix
-`established sender lookup failed:` so every pause or skip it causes can be found later
-(§7.5).
+`established sender lookup failed:` so the drip pauses it causes can be found later
+(§7.5). Precall and reminder records keep only `db_error` (`precall-sms.ts:106`,
+`seller-reminder.ts:406`), so a `db_error` there during rollout is treated as
+unexplained and looked at by a person until shown otherwise.
 
 **Sender selected is not message permitted.** The opening-identity check runs after
 resolution exactly as today, against the selected pair.
