@@ -1,7 +1,7 @@
-# Local-number follow-ups and number rotation — plan (v3)
+# Local-number follow-ups and number rotation — plan (v4)
 
 Date: 2026-12-24. Status: **plan only, build not authorized.** Code refs are `origin/main`
-@ `45d8a5d7e`. v3 answers Codex (gpt-6-astra) rounds 1 (5 blocking) and 2 (4 blocking) and adds
+@ `45d8a5d7e`. v3 answers Codex (gpt-6-astra) rounds 1 (5 blocking), 2 (4) and 3 (2) and adds
 Jarrad's rotation requirement; see §13.
 
 Production and provider statements are **dated observations** (read-only SQL on
@@ -239,9 +239,15 @@ The lookup-failure error text always starts with the fixed prefix
 (§7.5).
 
 **Sender selected is not message permitted.** The opening-identity check runs after
-resolution exactly as today, against the selected pair. Rows whose number came from
-this step carry `metadata.senderSource = "established"` (pending insert `send.ts:~905`,
-queue insert `:1660-1687`); nothing reads it, it is rollout evidence.
+resolution exactly as today, against the selected pair.
+
+**Captured resolution evidence.** With the flag on, every row whose sender came from the
+resolver records what the resolver decided, at the moment it decided:
+`metadata.senderSource` = `explicit` | `sticky` | `campaign` | `established` | `default`,
+and for `established` also `metadata.senderEvidenceId` (the message row it ranked first)
+and `senderEvidenceTier` (`E1` | `E2`). Written in the pending insert (`send.ts:~905`)
+and the queue insert (`:1660-1687`). Nothing reads these to send; they are what the
+rollout audit checks, so the audit does not have to rebuild history. Flag off: no stamp.
 
 ### 4.3 Callers
 
@@ -418,12 +424,16 @@ Sender choice reverts immediately and has no stored state. **Not undone by the f
   audited `retrySequenceStep` (`enrollment.ts:666`), which itself only retries a claim
   whose durable outcome is `not_attempted` / `definitively_rejected`. Check that
   outcome per run first; anything else stays reconciliation-only.
-- Reminders `skipped` with reason `blocked_no_approved_sender` are terminal. A reminder
-  that hit a lookup failure goes through the existing `db_error` retry
-  (`seller-reminder.ts:393-406`) and may end sent, skipped or expired. Recovery: list
-  reminders touched since the flip by final state and last reason, with appointment
-  time; those still in the future and not sent are reported to Jarrad for a manual
-  text; expired ones are not sent.
+- **Reminders.** A blocked reminder is `skipped` (terminal, nothing sent). A reminder
+  that hit a lookup failure stays **pending with a scheduled retry**
+  (`seller-reminder.ts:406`, `:456-464`) and can still send by itself; a later attempt
+  can also end `uncertain` or `failed` (`:391-404`, `:421-425`). Recovery lists every
+  reminder touched since the flip by state. A manual text is suggested to Jarrad **only**
+  for a reminder that is terminally `skipped` with proof nothing was attempted and whose
+  appointment is still ahead. A reminder that is pending or claimed is left to its own
+  retry (or cancelled first, then handled as skipped) — never texted by hand alongside
+  a live retry. `uncertain` and accepted outcomes are reconciliation-only, never resent.
+  Expired ones are not sent.
 - Rows queued while the flag was on keep their stamp and release as stamped.
 During a deploy, instances may disagree for seconds; each send is valid under one rule.
 
@@ -492,11 +502,16 @@ Written before the code they cover. No real seller text in any fixture.
   paused `provider_failed` → flag off → ordinary resume refuses → `retrySequenceStep`
   retries and the step sends by today's path; reminder lookup error follows the
   existing retry to its terminal state and appears in the recovery list.
-- Audit script (§11 step 5) against fixtures: **detects** an untagged send from the
-  default to a 317-history seller; **accepts** a valid E2 send, a queued row whose
-  seller was texted from another number between enqueue and release, and a seller
-  whose established sender legitimately changed after the flip; lists attempts that
-  failed before any message row was inserted.
+- Audit script (§11 step 5) against fixtures: an untagged automatic send from the
+  default to a 317-history seller → **wrong**; a valid E2 send, a queued row whose
+  seller was texted from another number between enqueue and release, and a seller whose
+  number legitimately changed after the flip → **consistent**; a send that landed
+  between resolution and insert, a candidate whose status/`sent_at` changed afterwards,
+  and a legacy null-`sent_at` row → **consistent** or **reconcile**, never **wrong**;
+  attempts that failed before any message row was inserted are listed.
+- Reminder recovery: lookup failure → pending retry → rollback → the recovery list shows
+  it as pending and offers no manual text; lookup failure → retry → `uncertain` → listed
+  as reconciliation-only.
 - Existing suites for bulk queue, release, routing-v2 dispatch, rep SMS, inbox reply,
   asked-offer backfill stay green **unchanged** (flag off = today).
 
@@ -520,6 +535,15 @@ review; Codex (`gpt-6-astra`) `APPROVE_MERGE: YES` at the current head; CI green
 7. **Resting numbers accumulate** — cost and catalog clutter; §6.4 a, PR C panel.
 8. **Rep-row filter** behaves differently on PostgREST than assumed → I1 on real
    Postgres before merge.
+
+### Known edge cases / follow-ups (recorded, not designed for)
+- Two first contacts to one seller racing on different numbers (exists today; first
+  contacts are campaign sends with an explicit number).
+- A send landing in the milliseconds between another send's resolution and its insert:
+  the later text may use the earlier number once. The audit shows it as **reconcile**.
+- Old and new instances disagreeing for seconds during the flag deploy.
+- A Sendillo messaging blip outside the runbook window (follow-up 1).
+- A seller phone with 500+ outbound rows fails closed (prod maximum is 106).
 
 ## 10. Relation to the multi-number plan; slices
 
@@ -573,16 +597,21 @@ the missed catalog refreshes on 2026-12-24.
      automatic lead-page sends (`metadata.senderMode = 'auto'`), with no `campaign_id`;
    - attempts that never inserted a message: skipped `sequence_step_runs`, reminder rows
      skipped or retried, precall results, each with its reason.
-   For each message row it recomputes the expected sender **as of the row's
-   `created_at`** (the moment of resolution for both immediate and queued rows): sticky
-   from inbounds before that time; else established from candidate rows created before
-   it, counting a row as E1 only if its `sent_at` is at or before it; else the default.
-   Assertions: `from_address` = expected sender; `senderSource` is `established` exactly
-   when the established step supplied it; no attempt reason is a lookup failure or
-   `established_sender_unavailable`; `provider_failed` pauses not above the pre-flip
-   baseline. Comparing at resolution time is what lets a valid E2 send, a frozen queue
-   stamp and a later legitimate change of number pass, while a default-path regression
-   with no tag fails. Campaign rows and `explicit` picks are outside the population.
+   It does not rebuild what the resolver saw (a send can land between resolution and
+   insert, and receipts later change a row's status and `sent_at`). It reads the
+   captured `senderSource` / `senderEvidenceId` (§4.2) and sorts every row into:
+   - **consistent** — stamp present; for `established`, `from_address` equals the
+     evidence row's `from_address`; for `default`, the phone has no candidate row
+     created before this one; for `sticky`, an earlier inbound to that number exists;
+   - **wrong** — an automatic row with **no stamp** (covers a regression that skips the
+     new code), or `established` whose `from_address` differs from its evidence row;
+   - **reconcile** — everything else, e.g. `default` for a phone that now shows earlier
+     candidate history (ranked with `coalesce(sent_at, created_at)`, so legacy null
+     `sent_at` rows count). A person looks at each; it is not auto-judged.
+   Pass = zero **wrong**, every **reconcile** explained, no attempt reason that is a
+   lookup failure or `established_sender_unavailable`, and `provider_failed` pauses not
+   above the pre-flip baseline. Campaign rows and `explicit` picks are outside the
+   population.
 6. **Rollback** — §7.5, including the two recovery lists.
 
 Rotation needs none of the above steps per swap; it is §6.2 once PR B is on.
@@ -637,3 +666,10 @@ recorded as incompatible with rotation.
    it catches an untagged default regression and accepts E2 / frozen-queue cases.
 Non-blocking: the pinning/rotation objection narrowed; release requires an
 outstanding-work inventory.
+
+**v4 (Codex round 3).** 1. The audit no longer rebuilds resolution-time history: the
+resolver records its own decision (`senderSource`, `senderEvidenceId`, tier) on every
+flag-on row, and the audit sorts rows into consistent / wrong / reconcile. 2. Reminder
+recovery never suggests a manual text beside a live retry; uncertain and accepted
+outcomes stay reconciliation-only. Added a short "Known edge cases" list (§9) for
+unlikely timing cases that are recorded rather than designed for.
