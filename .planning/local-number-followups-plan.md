@@ -1,32 +1,43 @@
-# Local-number follow-ups — plan (v1)
+# Local-number follow-ups and number rotation — plan (v2)
 
 Date: 2026-12-24. Status: **plan only, build not authorized.** Code refs are `origin/main`
-@ `45d8a5d7e`. Production facts are read-only SQL on `copflsklaefwzipsrjqz`, 2026-12-24
-~21:45 UTC.
+@ `45d8a5d7e`. v2 answers Codex (gpt-6-astra) round 1 (5 blocking) and adds Jarrad's
+rotation requirement; see §13.
+
+Production and provider statements are **dated observations** (read-only SQL on
+`copflsklaefwzipsrjqz` and public Sendillo pages, 2026-12-24 ~21:45 UTC). They are not
+verifiable from the checkout and every one used as a gate is re-checked in §11.
 
 ## 1. Goal and non-goals
 
-**Goal.** When Sandra sends a seller-facing Sendillo text that has no campaign and no
-reply to answer, it goes out from the business number Sandra last used with that seller
-phone, instead of the env default Kansas City number. An Indianapolis seller first
-texted from `+13177323892` keeps getting drips, Norma precall texts and appointment
-reminders from `+13177323892`; a Savannah seller from `+19126419288`.
+**Goal 1 — follow-ups keep the seller's number.** A seller-facing Sendillo text that has
+no campaign and no reply to answer goes out from the business number Sandra last used
+with that seller phone, not the env default Kansas City number. An Indianapolis seller
+first texted from `+13177323892` keeps getting drips, Norma precall texts, appointment
+reminders and the composer's automatic sender on `+13177323892`; Savannah on
+`+19126419288`.
+
+**Goal 2 — Jarrad can change sending numbers a couple of times a month** with a short
+runbook and no engineering work per swap (§6).
 
 **Non-goals.**
-- No multi-number campaigns, no even split, no pinning table writes. The PR #971 objects
+- No multi-number campaigns, no even split, no pinning-table writes. PR #971 objects
   (`sms_sender_settings`, `sms_sender_assignments`, `resolve_sms_sender`,
   `admit_sms_submission`, …) stay untouched and off.
-- No change to which number a **campaign** uses (still the campaign's Delivery sender,
-  passed as explicit `from` by `bulk-queue.ts:173-197`, `:549`).
-- No change to replies (routing-v2, inline reply, inbox bulk reply already answer from
-  the number the seller texted), rep SMS (rep's own number), or internal alerts
+- No change to which number a **campaign** uses (the campaign's Delivery sender, passed
+  as explicit `from`, `bulk-queue.ts:173-197`, `:549`), and no change of sender on a
+  campaign that already has outbound rows (the existing lock stays).
+- No change to replies (routing-v2, inline reply, inbox bulk reply answer from the number
+  the seller texted), rep SMS (rep's own number) or internal alerts
   (`REP_SMS_FROM_NUMBER`).
-- No seller-facing wording, rule, template or classifier change.
-- No migration. No texts sent and no campaign launched by any step of this plan.
-- Does not choose a number for a seller Sandra has never texted (§7 risk 1).
-- Does not add a Sendillo messaging-status pre-check to the send gate (§5.2).
+- **No change to the opening-identity rule** and no seller-facing wording, rule, template
+  or classifier change.
+- No buying, attaching, freeing or releasing of numbers by Sandra. No texts sent and no
+  campaign launched by any step of this plan.
+- Does not choose a number for a seller Sandra has never texted (§9 risk 1).
+- Does not move a seller from a retired number to a replacement number (§6.4 option b).
 
-## 2. Current state (verified)
+## 2. Current state
 
 **Resolver.** `resolveOutboundFromAddress` (`src/lib/messaging/send.ts:2849-2987`),
 called by immediate send (`:858`) and `queueForLater` (`:1610`, stamps `from_address`
@@ -34,356 +45,498 @@ at `:1677`). Order: explicit `from` (`:2870`) → sticky = newest inbound `to_ad
 for the same contact + property + seller phone (`:2875`, `:2989-3019`) → campaign
 Delivery sender if `campaignId` (`:2891`) → provider default `SENDILLO_FROM_NUMBER`
 (`:2910-2919`), reached only when `allowDefaultFromWhenNoSticky || !requireStickyFrom
-|| !supportsInventory`. Then the inventory gate (`:2922-2984`): the number must have a
+|| !supportsInventory`. Then the inventory gate (`:2922-2984`): the number needs a
 `provider_sender_numbers` row with `status='active'` (`delivery.ts:346-369`); the gate
 does **not** read `messaging_status`.
 
-**Seller-facing callers that reach the env default** (no campaign, seller never replied
-on that contact + property):
+**Seller-facing paths that can reach the env default** (no campaign, seller never
+replied on that contact + property):
 
-| Caller | Call | Flags |
+| Path | Where | How the default is reached |
 |---|---|---|
-| Drips | `src/lib/sequences/tick.ts:532-538` | `requireStickyFrom`, `allowDefaultFromWhenNoSticky` |
+| Drips | `src/lib/sequences/tick.ts:532-538` | `requireStickyFrom` + `allowDefaultFromWhenNoSticky` |
 | Norma precall SMS | `src/lib/norma/precall-sms.ts:89-99` | same |
-| Seller appointment reminder | `src/lib/my-leads/seller-reminder.ts:359-366` | neither (so default allowed) |
-| Lead-page composer default | `src/app/(dashboard)/leads/[id]/page.tsx:650-669` picks newest inbound `to_address`, else the provider default, and the composer sends it as explicit `from` (`send-sms-stamped.ts:100-108`) | explicit |
+| Seller appointment reminder | `src/lib/my-leads/seller-reminder.ts:359-366` | neither flag, so default allowed |
+| Lead-page composer | `leads/[id]/page.tsx:650-669` computes newest inbound `to_address`, else the provider default; `sms-composer.tsx:55` seeds picker state once and `:92-94` fills an empty picker with the first sendable number; `:133` submits it; `send-sms-stamped.ts:100-108` passes it as explicit `from` | explicit |
 
-Callers that never reach the default and are unchanged: bulk/campaign queue (explicit
-campaign sender), queued release (stamped `from_address`, `send.ts:1858-1902`),
-routing-v2 / held drafts (`ai-responder/dispatch.ts:6844`, inbound's number),
-asked-offer backfill (sticky-only), rep SMS (`rep-sms.ts`), inbox bulk reply
-(`inbox/reply-dispatch-sql.ts`, sender frozen from the inbound), hot-seller / hold
-alerts and rep reminders (internal recipient, `notifications/rep-sms.ts`).
+Paths that never reach the default and are unchanged: bulk/campaign queue (explicit
+campaign sender), queued release (stamped `from_address`, `send.ts:1858-1902`, sent at
+`:2277-2280`), routing-v2 / held drafts (`ai-responder/dispatch.ts:6844`), asked-offer
+backfill (sticky-only), rep SMS, inbox bulk reply (sender frozen from the inbound),
+internal alerts (`notifications/rep-sms.ts`).
 
-**Opening-identity rule** (`send.ts:870-901`, `:181-229`): a body without the opener
-identity is refused unless a `sent`/`delivered` outbound or a received inbound exists for
-that exact (seller phone, business number) pair. So today a drip follow-up to a
-non-replying Indianapolis seller resolves to the KC default and is then **refused**
-(`db_error`), which pauses the enrollment as `provider_failed` (`tick.ts:893-925`). The
-defect is "follow-ups do not go out, or go out from 816 when the body carries the
-identity" — both are fixed by resolving the number the seller already knows.
+**Opening-identity rule** (`send.ts:870-901`, queue `:1624-1649`, evidence
+`:181-229`): a body without the opener identity is refused unless a `sent`/`delivered`
+outbound or a received inbound exists for that exact (seller phone, business number)
+pair. Queued, pending and failed rows are not evidence (`:198-201`). So today an
+identity-free drip follow-up to a non-replying Indianapolis seller resolves to the KC
+default and is **refused** (`db_error`), which pauses the enrollment `provider_failed`
+(`tick.ts:893-925`); a body that carries the identity goes out from 816.
+
+**Campaign sender lock.** `campaign_delivery_settings` sender cannot change once the
+campaign has any outbound row (`20260702143000_…lock_bypass.sql:3-46`).
 
 **Inbound threading.** `resolveInboundThread(from, to)` narrows candidate properties by
 the business number (`src/lib/messages/threading.ts:340-377`); the conversation id is
-keyed on contact + property only (`:176-185`). Status receipts match on provider
-message id.
+keyed on contact + property only (`:176-185`).
 
-**Sendillo** (public OpenAPI `https://www.sendillo.com/api/v1/openapi` + public docs,
-read 2026-12-24): `from` is required on every send and is chosen by the caller; no
-sticky-sender, pool or messaging-service feature; errors `invalid_sender` and
-`invalid_campaign_sender`; no documented per-number rate limit; inbound webhook carries
-`data.from` (seller) and `data.to` (business number), no thread id.
-`GET /api/v1/numbers/purchased` returns `numberStatus`, `messagingStatus`,
-`attachedBrand`, `attachedCampaign`.
+**Sendillo — public OpenAPI and docs (dated observation).** `from` is required on every
+send and chosen by the caller; no sticky-sender or pool feature. Errors
+`invalid_sender`, `invalid_campaign_sender`. Number lifecycle:
+`GET /api/v1/numbers/available[/search]`, `POST /api/v1/numbers/purchase`,
+`GET /api/v1/numbers/purchased`, `POST /api/v1/campaigns/{id}/numbers`
+(assignment starts `PENDING`), `POST /api/v1/numbers/purchased/{id}/free-up` (stays on
+the account, cleared from campaigns), `POST …/{id}/release` (removed from the account).
+Free-up and release of a campaign number are allowed "only when that campaign has more
+than 1 number". **Not found in any public Sendillo page:** a recommendation to rotate or
+replace numbers; what happens to inbound texts after release; a hold period before a
+released number is resold (the app says released numbers "go back to Buy Numbers"); how
+long `PENDING` lasts; per-number limits. Sendillo's Terms list "snowshoeing" as
+prohibited. §12 decision 3.
 
-**Production.**
-- `sms_sender_settings` 0 rows, `sms_sender_assignments` 0 rows (pinning off, never used);
-  `campaign_sender_numbers` 279 rows (PR #971 backfill + mirror trigger).
-- `provider_sender_numbers`: 4 rows, all `status='active'`: `+18164876899` and
+**Production (dated observation).**
+- `sms_sender_settings` 0 rows, `sms_sender_assignments` 0 rows; `campaign_sender_numbers`
+  279 rows (PR #971 backfill + mirror trigger). `organizations.sendillo_brand_name` null.
+- `provider_sender_numbers`: 4 rows, all `status='active'`: `+18164876899`,
   `+18164876883` (Active, "Kansas City Metro SMS Outreach", BMH Group), `+18163780213`
-  (messaging Inactive, not assigned), `+18162939379` (Active, another brand).
-  **`+13177323892` and `+19126419288` are not in the catalog.** Last sync
-  2026-12-24 21:15:47 UTC. The sync runs inside the `sendillo-health-snapshot` cron
-  (`vercel.json`, every 15 min, from 06:00 America/Chicago, needs `SENDILLO_ORG_ID`;
-  `route.ts:22-29`, additive). The snapshot row was also last written 21:15:44, so the
-  cron missed its 21:30 and 21:45 runs. The other trigger is the Campaigns page refresh
-  (`campaigns/actions.ts:900-916`, full sync, deactivates numbers missing from Sendillo).
-- Sendillo outbound history, non-rep: 165,406 seller phones; all `sent`/`delivered` rows
-  are from `+18164876899` except 4 rows to one phone from `+18162939379` (August test
-  campaigns). 8 phones have rows from more than one number. Older rows have a null
-  `from_address` or a number that is not in the catalog (`+18162804181`).
-- Index `idx_messages_org_to_sms_outbound_created`
-  (`messages (org_id, to_address, created_at desc, id desc) where direction='outbound'
-  and channel='sms'`) exists in production (PR #971).
-- 4,675 active drip enrollments.
+  (messaging Inactive, not assigned), `+18162939379` (Active, **another brand**).
+  **`+13177323892` and `+19126419288` are not in the catalog.** No successful catalog
+  refresh observed after 21:15:47 UTC; the health snapshot row the same cron writes
+  first was also last written 21:15:44. Cause unknown until the Vercel cron log is read
+  (the route may have run and failed before writing). Triggers: the
+  `sendillo-health-snapshot` cron (every 15 min from 06:00 America/Chicago, needs
+  `SENDILLO_ORG_ID`, additive; `route.ts:22-29`, `:51-63`) and the Campaigns-page
+  refresh (`campaigns/actions.ts:900-916`, full sync, deactivates numbers missing from
+  Sendillo).
+- Non-rep Sendillo outbound: 165,406 seller phones. All `sent`/`delivered` rows are from
+  `+18164876899` except 4 rows to one phone from `+18162939379` (August test campaigns).
+  8 phones have rows from more than one number. Most rows per phone: 106.
+  Older rows have a null `from_address` or a non-catalog number (`+18162804181`).
+- Repliers by business number: `+18164876899` 21,069 seller phones (last inbound
+  2026-12-23); `+18164876883` 1; `+18162939379` 1.
+- 36 `queued` outbound rows in total (all created in October); 4,675 active drip
+  enrollments; 14 enrollments paused `provider_failed`.
+- Index `idx_messages_org_to_sms_outbound_created` (`messages (org_id, to_address,
+  created_at desc, id desc) where direction='outbound' and channel='sms'`) exists.
 
 ## 3. Decision
 
 **Pick: a narrow "established sender" step in the existing resolver, behind an env flag
-that ships off.** One code PR, no migration.
+that ships off, plus a rotation runbook.** One code PR, no migration. An optional
+second PR adds a "resting number" marker if Jarrad wants it (§6.5).
 
-**Rejected: switching on the multi-number plan's pinning (its PR 2).** Reasons, each
-checked in the merged SQL:
-1. It cannot express this use case with allocation off. `sms_sender_resolve_core`
-   (`20261112120100_…rpcs.sql:453-466`) lets a campaign allocate only when its primary
-   equals `default_sender_phone`; an Indianapolis campaign whose primary is the 317
-   number answers `campaign_has_no_sendable_number`. Using a non-default number needs
-   pinning **and** allocation on, which the plan gates behind its PRs 2, 3 and (for the
-   adoption runner) 4, the inbox ledger change, and a ~20-minute sending pause.
-2. Rollback is one-way: pinning cannot be turned off once any seller is assigned to a
-   non-default number (`enforce_sms_sender_settings`, `:311-323`). The first 317 send
-   would make it permanent.
-3. A listed PR #971 follow-up is live in the SQL: evidence requires the number to be
-   sendable at that instant (`sms_sender_evidence` → `is_pool_sender`, `:198`, `:216`).
-   An unassigned Indianapolis seller resolved during a blip — like today's, while
-   numbers were being attached — gets no evidence, falls to step 5, and is assigned the
-   KC default **immutably**.
-4. Size: fence on three submission paths, release adoption, hold states, composer lock,
-   conflict preview. Weeks of work and review for a two-market need.
+**Rejected: switching on the multi-number plan's pinning (its PR 2).** Checked in the
+merged SQL:
+1. A **new** local-number campaign cannot allocate with allocation off:
+   `sms_sender_resolve_core` (`20261112120100_…rpcs.sql:453-466`) admits only a primary
+   equal to `default_sender_phone`, else `campaign_has_no_sendable_number`. (Sellers who
+   already have eligible local history would be adopted by evidence at `:395-405`
+   without allocation; the block is on first contacts.) Local campaigns therefore need
+   pinning **and** allocation on: the plan's PRs 2–3, the inbox ledger change, and a
+   ~20-minute sending pause.
+2. Rollback is one-way: pinning cannot be turned off once any seller is assigned a
+   non-default number (`enforce_sms_sender_settings`, `:311-323`).
+3. Assignments are immutable and "no re-assignment" / "no automatic retirement" are
+   v7 non-goals. **Twice-monthly rotation is the opposite requirement:** every swap
+   would strand a growing set of sellers on a number that can never be moved. v7 would
+   need a retire/reassign design before it could be switched on at all.
+4. Evidence requires the number to be sendable at that instant (`sms_sender_evidence`
+   → `is_pool_sender` → `is_sendable_sender`, `:77-84`, `:89-112`, `:198`, `:216`). An
+   unassigned local seller resolved during an attach blip gets no evidence, falls to
+   step 5 and is assigned the KC default immutably.
+5. Size: fence on three submission paths, release adoption, hold states, composer lock,
+   conflict preview.
 
 **Strongest case against the pick.**
-- *It infers instead of recording.* The number is recomputed from history on each send,
-  so it can move: a manual composer send from another number makes later automation
-  follow that number. Pinning would hold one number forever. Answer: "follow the number
-  the seller last saw from us" is the behaviour wanted here, the only actors who can
-  move it are Jarrad's own explicit picks, and no state means nothing to reconcile or
-  unwind.
-- *Two mechanisms.* The pinning schema stays dormant and this adds a second, weaker
-  rule that a later pinning build must absorb. Answer: the rule is the plan's own
-  evidence step 2b (newest non-rep `sent`/`delivered` outbound), so adoption under
-  pinning would assign the same number; §8 lists the differences. The step is ~60 lines
-  behind one flag and is deleted when `resolve_sms_sender` is wired.
-- *No concurrency guarantee.* Two first contacts racing can use two numbers. Answer:
-  true today as well; first contacts are campaign sends with an explicit number, and
-  this change does not touch them.
-- *It does not know a seller's market.* A seller Sandra has never texted still gets the
-  KC default on a campaign-less first text (§7 risk 1). Pinning does not solve that
-  either (its step 5 is the same default).
+- *It infers instead of recording.* The number is recomputed from history on each send
+  and can move when a newer text is sent from another number (a campaign, or an
+  operator's deliberate pick). Pinning holds one number. Answer: with rotation as a
+  requirement, "follow the number we last actually texted this seller from" is the
+  wanted behaviour, and no state means nothing to reconcile.
+- *Two mechanisms.* Pinning stays dormant and a later build must absorb this rule (§10
+  lists the differences). Answer: one helper and one flag, removed when
+  `resolve_sms_sender` is wired.
+- *No concurrency guarantee.* Two racing first contacts can use two numbers. Answer:
+  true today; first contacts are campaign sends with an explicit number, untouched here.
+- *It does not know a seller's market.* A never-texted seller still gets the KC default
+  on a campaign-less first text (§9 risk 1). Pinning's step 5 is the same default.
 
-If Jarrad later wants several numbers inside one campaign, the multi-number plan is
-still the route; this change neither blocks nor advances it.
+## 4. Design — established sender
 
-## 4. Design
+### 4.1 Definition
 
-### 4.1 Established sender (definition)
-
-For org `O`, provider `sendillo`, seller phone `P` (normalised E.164, the send's
-`to_address`):
+For org `O`, provider `sendillo`, seller phone `P` (normalised E.164; the send's
+`to_address`).
 
 *Candidate rows* = `messages` with `org_id = O`, `channel='sms'`, `direction='outbound'`,
 `provider='sendillo'`, `to_address = P`, `from_address` not null, **not rep traffic**
-(`metadata->repSms` is null; rep rows are written with that key by
-`rep-sms.ts` through the shared pipeline), and `from_address` **is a catalog number**
-(any `provider_sender_numbers` row for `O` + `sendillo`, whatever its status). Rows from
-numbers Sandra's catalog has never held (legacy `+18162804181`, null) are not candidates.
+(no `metadata.repSms` key), and `from_address` **in the catalog** (any
+`provider_sender_numbers` row for `O` + `sendillo`, whatever its `status`,
+`messaging_status`, campaign or brand).
 
-1. **E1** — newest candidate with `status in ('sent','delivered')`
-   (`created_at desc, id desc`).
-2. **E2** — else newest candidate of any other status (queued, paused, pending, failed).
-   This covers a seller whose local-number opener is still queued, in flight, or failed:
-   the number Sandra last tried for them is still their number; a failed 317 opener must
-   not turn into an 816 follow-up.
-3. Else: no established sender.
+- **E1 — last actually sent.** Among candidates with `status in ('sent','delivered')`,
+  the greatest `coalesce(sent_at, created_at)`; ties by `created_at desc, id desc`.
+  Release sets `sent_at` without touching `created_at` (`send.ts:2285-2295`), so a row
+  queued Monday and released Wednesday outranks a row created and sent Tuesday. Legacy
+  sent rows with a null `sent_at` rank by `created_at`.
+- **E2 — last attempted.** Only when E1 is empty: the candidate with the greatest
+  `created_at` (ties `id desc`), any status.
+- Else: none.
 
-Phone-wide on purpose (not per contact/property): one seller phone sees one number.
+Phone-wide on purpose: one seller phone sees one number.
+
+**One read, one snapshot.** The helper issues a single statement that returns every
+candidate row for `P` (`id, from_address, status, sent_at, created_at`, the `repSms`
+key), ordered `created_at desc, id desc`, limit 500, and ranks E1/E2 in memory. A row
+moving `queued → pending → sent` between two reads therefore cannot make history
+disappear. 500 returned rows (prod maximum is 106) is a lookup failure: fail closed.
+
+**Eligibility is deliberately wider than PR #971's SQL evidence**, which needs a pool
+number that is sendable right now and on the org's brand. Reasons: a number that is
+briefly not sendable must hold the send, not be skipped (§7.2); a freed-up or resting
+number (§6) must keep its sellers. Consequence, accepted and surfaced by the pre-flip
+audit: the one August test phone whose last sent text came from the other-brand
+`+18162939379` would get campaign-less follow-ups from that number (§12 decision 4).
 
 ### 4.2 Resolver change (`send.ts`)
 
-New flag `SMS_ESTABLISHED_SENDER_ENABLED` (env, parsed like `envFlag`, **default off**,
-read on every call). New `fromSource` value `"established"`.
+Flag `SMS_ESTABLISHED_SENDER_ENABLED` (env, **default off**, read on every call). New
+`fromSource` value `"established"`.
 
-In `resolveOutboundFromAddress`, after the campaign step and **immediately before** the
-default step, under exactly the default step's existing condition and only for
-inventory providers:
+After the campaign step and **immediately before** the default step, under exactly the
+default step's existing condition, inventory providers only:
 
 ```
 if (!fromAddress && flagOn && supportsInventory &&
     (allowDefaultFromWhenNoSticky || !requireStickyFrom)) {
-  established = loadEstablishedSender(orgId, providerId, toAddress)   // §4.1
-  if (lookup error)  -> { ok:false, db_error }          // fail closed, never the default
-  if (established)   -> fromAddress = it; fromSource = "established"
+  r = loadEstablishedSender(orgId, providerId, toAddress)        // §4.1
+  if (r is error)  -> { ok:false, db_error }        // fail closed, never the default
+  if (r.number)    -> fromAddress = r.number; fromSource = "established"
 }
-// existing default step runs only if fromAddress is still null
+// the existing default step runs only if fromAddress is still null
 ```
 
-Inventory gate, extended for the new source only:
-- established number `approved` → send from it.
-- established number in the catalog but not `active` → **no fallback to the default**:
-  return `blocked_no_approved_sender` with `senderSource: "established"` (new optional
-  field on that outcome) and a reason naming the number.
+Inventory gate for the new source:
+- catalog `status='active'` → send from it;
+- otherwise → **no fallback**: `blocked_no_approved_sender` with the new optional field
+  `senderSource: "established"` and a reason naming the number.
 
-Consequences by construction:
-- Explicit, sticky and campaign results are untouched (the step runs only when all
-  three produced nothing).
-- Sticky-only callers (asked-offer backfill, composer without a pick) never reach it.
-- With the flag off the function is byte-for-byte today's path (no extra query).
-- The catalog rows are read once per resolution and shared by the candidate filter and
-  the gate (today `getSenderInventoryState` already reads them all; `delivery.ts:354`).
-  Cost when the step runs: one catalog read (existing) + one or two indexed `messages`
-  reads on `idx_messages_org_to_sms_outbound_created`.
+By construction: explicit, sticky and campaign results are untouched; sticky-only
+callers never reach the step; with the flag off no extra query runs and the path is
+today's. Cost when the step runs: the catalog read that exists today
+(`delivery.ts:354`, shared with the gate) plus one indexed `messages` read.
 
-Rows whose number came from this step carry `metadata.senderSource = "established"`
-(merged into the pending insert at `send.ts:~905` and the queue insert at `:1660-1687`).
-Evidence for the rollout checks; nothing reads it.
+**Sender selected is not message permitted.** The opening-identity check runs after
+resolution exactly as today, against the selected pair. Rows whose number came from
+this step carry `metadata.senderSource = "established"` (pending insert `send.ts:~905`,
+queue insert `:1660-1687`); nothing reads it, it is rollout evidence.
 
 ### 4.3 Callers
 
 - **Drips** (`tick.ts`): no call change. In the `blocked_no_approved_sender` case
-  (`:845-864`), when `outcome.senderSource === "established"` the enrollment is paused
-  with `pause_reason = "established_sender_unavailable"` instead of the first-touch
-  reason (`pause_reason` is free text; `20261008143600_…:5`). Same skip + pause
-  mechanics as today.
-- **Norma precall** (`precall-sms.ts:104-109`): no change; a blocked outcome is already
-  `refused` (no text, call still placed).
-- **Seller reminder** (`seller-reminder.ts:416-418`): no change; blocked outcomes are
-  already `skipped` with the status as reason.
-- **Lead-page composer default** (`leads/[id]/page.tsx:650-669`): with the flag on,
-  `preferredFromNumber` = newest inbound `to_address` → **established sender for the
-  page's destination phone, if `active` in the catalog** → provider default. Uses the
-  same exported helper. The picker stays free; an explicit pick still wins.
+  (`:845-864`), `senderSource === "established"` pauses the enrollment with
+  `pause_reason = "established_sender_unavailable"`. That reason is added to the
+  `couldnt_send` list in `src/lib/sequences/drip-status.ts:60`; `pauseReasonText`
+  (`:40-42`) keeps its existing generic sentence for it (no new operator wording).
+- **Norma precall** (`precall-sms.ts:104-109`): unchanged; blocked → `refused`, the call
+  is still placed.
+- **Seller reminder** (`seller-reminder.ts:416-418`): unchanged; blocked → `skipped`.
+- **Lead-page composer.** The untouched picker stops being an explicit override:
+  - `page.tsx` (flag on) passes a sender state instead of a bare number:
+    `auto` with the number the server would use now (newest inbound → established →
+    default), or `unavailable` (established number not active), or `error`.
+  - `sms-composer.tsx` tracks whether the operator changed the picker. Touched → today's
+    explicit `from`. Untouched → submits no `from`. The `:92-94` auto-fill of an empty
+    picker is skipped when the flag is on.
+  - `send-sms-stamped.ts`, flag on and no `from`: calls `sendSmsToContact` with
+    `requireStickyFrom: true, allowDefaultFromWhenNoSticky: true`, so the number is
+    resolved **at submit time** (sticky → established → default). A stale page cannot
+    send from KC to a seller who was texted from 317 after the page loaded.
+  - `unavailable` / `error`: the picker shows no automatic number; an untouched submit
+    returns `blocked_no_approved_sender` / `db_error` (the inline reply already renders
+    the former, `inline-reply.tsx:164`; the composer gains the same case). Sending from
+    another number then takes a deliberate pick.
+  - Flag off: page, composer and action behave exactly as today.
 
-### 4.4 What a seller sees, by case (flag on)
+### 4.4 Outcomes by seller history (flag on, no reply on this contact + property)
 
-| Seller history (non-rep Sendillo) | Drip / precall / reminder / composer default |
-|---|---|
-| Only `+18164876899` (every KC seller today) | `+18164876899` — same as today |
-| Opener `sent`/`delivered` from 317 or 912 | that number |
-| Opener from 317 still queued, pending or failed | 317 |
-| Seller replied on this contact + property | number they texted (sticky, unchanged) |
-| KC earlier, then a newer 317 campaign text | 317 (newest) |
-| Never texted | default (unchanged) |
-| Established number deactivated in catalog | nothing sent; drip paused `established_sender_unavailable`; reminder skipped; precall refused |
+| Non-rep Sendillo history for the phone | Sender selected | Identity-free follow-up body | Body that carries the identity |
+|---|---|---|---|
+| Only `+18164876899` sent/delivered (KC sellers) | `+18164876899` | sent — same as today | sent — same as today |
+| Sent/delivered from 317 or 912 | that number | **sent** (today: refused on the KC pair) | sent from it (today: from 816) |
+| Local opener only queued / pending / failed (E2) | that number | refused by the identity rule — same result as today | sent from it (today: from 816) |
+| KC sent earlier, local sent later | local | sent | sent |
+| Never texted | default | today's behaviour | today's behaviour |
+| Established number not `active` in catalog | none | nothing sent: drip paused `established_sender_unavailable`, reminder skipped, precall refused, composer blocked | same |
 
-## 5. Required topics
+The Norma precall template (`precall-sms.ts:19-20`) does not carry the literal identity
+(`opening-identity.ts:6-10`), so it is "identity-free" in this table.
 
-### 5.1 Backfill / adoption
-None. Nothing is stored, so there is nothing to backfill. For every seller already
-texted from KC the established sender equals today's default, so flipping the flag
-changes nothing for them. This is checked, not assumed: rollout step 3 runs a read-only
-query listing every seller phone whose established sender differs from
-`SENDILLO_FROM_NUMBER` (expected: the one August test phone on `+18162939379`, plus
-anything texted from 317/912 by then). Any unexpected row stops the flip.
+## 5. (number intentionally unused)
 
-### 5.2 A number goes inactive
-Two different things, kept separate:
-- **Catalog-inactive** (`provider_sender_numbers.status <> 'active'`): only the manual
-  full sync sets this, when Sendillo no longer lists the number (released). Flag on:
-  those sellers' campaign-less texts are held (§4.4 last row), never rerouted to KC.
-  Recovery: number back in Sendillo → sync → resume the paused enrollments (filter
-  `pause_reason = 'established_sender_unavailable'`).
-- **Sendillo messaging blip** (`messagingStatus` Inactive while numbers are being
-  attached; PR #971 measured ~8 minutes for every number on the campaign). Sandra's send
-  gate does not look at `messaging_status` for any sender, today or after this change.
-  Sendillo rejects the send (`invalid_campaign_sender`), nothing reaches the seller from
-  any number, and the caller handles `provider_failed` as it does today (drip paused
-  `provider_failed`, 14 such enrollments exist now). This change does not make that
-  worse and never substitutes another number. Turning the blip into a hold-and-retry is
-  a separate, all-senders change (§9 follow-up 1); operationally: attach numbers outside
-  send hours.
+## 6. Number rotation
 
-### 5.3 Inbound threading
-No change to inbound code. The seller keeps one business number in their phone, so
-replies arrive on it, thread by that number as today, and are answered from it (sticky).
-Today's wrong-number follow-up would instead invite a reply to a second number, which
-the matcher may resolve to a contact-level thread.
+### 6.1 What rotation means here
+A new number takes over **new outreach** (new campaigns). The number it replaces stops
+being chosen for campaigns but stays on the account ("resting") so sellers already
+texted from it keep one number: their replies still arrive on it, and §4 keeps their
+follow-ups on it.
 
-### 5.4 Rollback switch
+### 6.2 Runbook (per swap; no engineering)
+1. **Buy and attach in Sendillo** (Jarrad; spend). Do the attach **after 21:00
+   America/Chicago**: attaching to campaign 62 put every number on it to
+   `messagingStatus` Inactive for a few minutes today (PR #971 measured ~8), and Sandra
+   sends nothing to sellers outside [08:00, 21:00) local (`quiet-hours.ts:8-12`).
+2. **Sync.** Wait for the cron or press the Campaigns-page refresh. Check the new row:
+   `status` active, `messaging_status` Active, attached to the BMH campaign and brand
+   (that is the sendable rule campaign create/revive already enforces,
+   `campaigns/actions.ts:997`).
+3. **Use it.** New campaigns select the new number in Delivery. A campaign that already
+   sent from the old number keeps it (lock, §2). Production holds no campaign backlog
+   (36 queued rows in total), so a swap is "next campaign uses the new number"; the
+   remainder of an unfinished list goes into a new campaign (campaign defaults already
+   skip contacted sellers).
+4. **Rest the old number.** Stop selecting it. Do not free it up or release it.
+5. If the KC primary itself rotates, `SENDILLO_FROM_NUMBER` in Vercel is updated to the
+   new KC number (it only decides campaign-less first texts to never-texted sellers).
+
+### 6.3 What sellers experience
+- Texted from the old number, never replied: follow-ups keep coming from the old number.
+- Replied on the old number: conversation stays on the old number (sticky).
+- Texts the old number after it is resting: arrives and threads normally.
+- First texted after the swap: new number.
+
+### 6.4 Retiring an old number for good — options
+
+| Option | What happens | Cost / risk |
+|---|---|---|
+| **a. Keep resting numbers** (recommended) | Nothing breaks. Release one only when it has had no inbound and no active drip for a period Jarrad sets | $1/month each as Jarrad reports it (the API listing sample shows a higher monthly price; confirm on the invoice). 24 swaps a year ≈ up to 24 extra numbers |
+| b. Move its sellers to the replacement | Needs new code (an old→new map consulted by §4) **and** a wording decision: the identity rule refuses identity-free follow-ups on a pair with no delivered history, so drips would stop unless their text changes. The seller sees a stranger's number mid-conversation, and replies to the old number still need it alive | Not built. Jarrad-only decision, with wording |
+| c. Release and let its sellers go quiet | After release and a full sync the catalog row turns inactive: drips pause `established_sender_unavailable`, reminders skip, composer needs a deliberate pick. Replies sent to the released number are lost to Sandra; Sendillo does not document a hold period, and the number returns to "Buy Numbers" | Lost replies; another buyer could receive them |
+
+Sendillo allows free-up/release only while the campaign has more than one number.
+"Free-up" detaches the number from the campaign; Sandra's catalog then shows
+`attached_campaign` "not assigned" while `status` stays active, so Sandra would still
+submit and Sendillo would reject with `invalid_campaign_sender`. Do not free up a number
+that still has sellers.
+
+### 6.5 Optional PR C — resting marker and numbers panel (only on Jarrad's yes)
+- Migration: nullable `provider_sender_numbers.resting_since timestamptz` (additive;
+  the sync never writes it).
+- Campaign create/revive and the Delivery picker refuse a resting number for **new**
+  campaigns; every other path ignores the marker (follow-ups and replies keep using it).
+- A numbers panel: per number, sendable state, sellers whose established sender it is,
+  repliers, last inbound, last outbound, active drips — the facts needed to decide a
+  release — with "rest" / "un-rest" buttons.
+- No buy / attach / release button. §12 decision 5.
+
+## 7. Required topics
+
+### 7.1 Backfill / adoption
+None; nothing is stored. For every seller texted only from KC the established sender
+equals today's default. Checked by the pre-flip audit (§11 step 3), not assumed.
+
+### 7.2 A number goes inactive
+- **Catalog-inactive** (`status <> 'active'`): set only by the manual full sync when
+  Sendillo no longer lists the number. Flag on: its sellers' campaign-less texts are
+  held, never rerouted to KC. Recovery in §7.5.
+- **Sendillo messaging blip.** Sandra's gate does not read `messaging_status` for any
+  sender, before or after this change. During a blip Sendillo rejects the send
+  (`invalid_campaign_sender`), nothing reaches the seller from any number, and callers
+  handle `provider_failed` as today (drip paused `provider_failed`). Not made worse;
+  never substitutes a number. Prevented operationally by §6.2 step 1. A code-level
+  hold-and-retry for all senders is follow-up 1 (§10).
+
+### 7.3 Inbound threading
+No inbound code changes. The seller keeps one business number, so replies arrive on it,
+thread by it as today and are answered from it. Resting numbers keep receiving.
+
+### 7.4 Outstanding work at flip time
+Queued/paused rows keep their stamped `from_address`; release sends the stamp
+(`send.ts:2277-2280`). The flag never restamps. The pre-flip audit lists every queued or
+paused **campaign-less** seller-facing Sendillo row whose stamp differs from the
+established sender the flag would compute, each with a disposition chosen by a person:
+leave (send as stamped) or cancel. No automatic restamp. Campaign rows are out of scope
+(explicit campaign sender, by design).
+
+### 7.5 Rollback and what it does not undo
 Unset `SMS_ESTABLISHED_SENDER_ENABLED` in Vercel production and redeploy (minutes).
-Stateless: no rows to repair, no assignment to unwind; rows already queued keep their
-stamped number and release as stamped. During a deploy, old and new instances may
-disagree for seconds; each send is individually valid under one rule or the other.
-After rollback, sellers revert to today's behaviour.
+Sender choice reverts immediately and has no stored state. **Not undone by the flag:**
+- Enrollments paused `established_sender_unavailable` and their skipped runs. Recovery:
+  list by that reason; each run was `not_attempted` (nothing sent), so resuming cannot
+  duplicate a text; resume through the existing enrollment resume
+  (`sequences/actions.ts:736` → `enrollment.ts:587`) after the number is active again
+  (or, after a rollback, knowing the next step resolves to the default).
+- Reminders `skipped` with reason `blocked_no_approved_sender` are terminal. Recovery:
+  list them with their appointment time; those still in the future are reported to
+  Jarrad for a manual text; expired ones are not sent.
+- Rows queued while the flag was on keep their stamp and release as stamped.
+During a deploy, instances may disagree for seconds; each send is valid under one rule.
 
-## 6. Tests / acceptance matrix
+## 8. Tests / acceptance matrix
 
-All written before the implementation they cover. No real seller text in any fixture.
+Written before the code they cover. No real seller text in any fixture.
 
-**Unit — `send.test.ts` (resolver, mocked client)**
+**Unit — `send.test.ts` (resolver)**
 
 | # | Case | Expect |
 |---|---|---|
 | U1 | flag off, no sticky, history on 317 | default; no history query issued |
-| U2 | flag on, E1 on 317 (active) | 317, `senderSource: established` in metadata |
-| U3 | flag on, sticky inbound on 912, history on 317 | 912 (sticky wins) |
-| U4 | flag on, explicit `from` | explicit; no history query |
-| U5 | flag on, `campaignId` with Delivery sender | campaign sender |
-| U6 | flag on, only rep rows on another number | default |
-| U7 | flag on, newest row from a non-catalog number, older `delivered` from 317 | 317 |
-| U8 | flag on, only queued / pending / failed rows on 317 | 317 (E2) |
-| U9 | flag on, `delivered` on KC older, `failed` on 317 newer | KC (E1 before E2) |
-| U10 | flag on, `delivered` KC then newer `delivered` 317 | 317 |
-| U11 | flag on, established 317 catalog-inactive | `blocked_no_approved_sender`, `senderSource: established`; default not used |
-| U12 | flag on, history lookup errors | `db_error`; default not used |
-| U13 | flag on, no history | default (today's result) |
-| U14 | flag on, sticky-only caller (`requireStickyFrom`, no allow-default), history on 317 | today's "No sticky sending number" error |
-| U15 | flag on, `queueOnly` | queued row stamped 317 + metadata |
-| U16 | flag on, history only for a different seller phone of the same contact | default |
+| U2 | flag on, E1 on 317 (active) | 317; `metadata.senderSource` set |
+| U3 | sticky inbound on 912, history on 317 | 912 |
+| U4 | explicit `from` | explicit; no history query |
+| U5 | `campaignId` with Delivery sender | campaign sender |
+| U6 | only rep rows on another number | default |
+| U7 | newest row from a non-catalog number, older delivered from 317 | 317 |
+| U8 | only queued / pending / failed rows on 317 | 317 selected (E2) |
+| U9 | delivered KC (older), failed 317 (newer) | KC (E1 before E2) |
+| U10 | delivered KC, then delivered 317 | 317 |
+| U11 | **out-of-order release:** KC row created Mon and sent Wed; 317 row created and sent Tue | KC (`sent_at` order) |
+| U12 | 317 row created Mon and sent Wed; KC row created and sent Tue | 317 |
+| U13 | legacy sent row with null `sent_at` | ranked by `created_at` |
+| U14 | established 317 catalog-inactive | `blocked_no_approved_sender`, `senderSource: established`; default not used |
+| U15 | history lookup errors, or returns 500 rows | `db_error`; default not used |
+| U16 | no history | default |
+| U17 | sticky-only caller, history on 317 | today's "No sticky sending number" error |
+| U18 | `queueOnly` | queued row stamped 317 + metadata |
+| U19 | history only for a different phone of the same contact | default |
+| U20 | **status transition:** the helper issues exactly one history statement; a fixture where the row is `queued` in one snapshot and `sent` in the next yields 317 in both | 317, never default |
 
 **Integration — real Postgres (`send.integration.test.ts`)**
-- I1: the `metadata->repSms is null` filter excludes a rep row and keeps a non-rep row.
-- I2: E1/E2 ordering with ties on `created_at` broken by `id`.
-- I3: org isolation — another org's rows to the same phone are not candidates.
-- I4: `explain` of the E1 query uses `idx_messages_org_to_sms_outbound_created`.
-- I5: opening identity — seller with a `delivered` opener from 317 and a follow-up body
-  without identity: flag off → refused (today); flag on → sent from 317.
+- I1 rep exclusion: a row with `metadata.repSms` is not a candidate; a row without is.
+- I2 ordering ties broken by `created_at`, then `id`.
+- I3 org isolation: another org's rows to the same phone are not candidates.
+- I4 `explain` of the history statement uses `idx_messages_org_to_sms_outbound_created`.
+- I5 identity, E1: delivered opener from 317 + identity-free body → flag off refused,
+  flag on sent from 317 — through immediate send, `queueOnly`, and release.
+- I6 identity, E2: opener from 317 only queued / pending / failed + identity-free body →
+  **refused** on all three paths (rule not weakened); identity-bearing body → from 317.
+- I7 the actual caller bodies: a drip follow-up template fixture, the Norma precall
+  template, and the reminder body, each against E1 and E2 history, match §4.4.
 
 **Callers**
-- `tick.test.ts`: drip to a 317-history seller sends from 317; established-unavailable
-  pauses with `established_sender_unavailable` and writes the skipped run; first-touch
-  pause reason unchanged for the default source.
-- `precall-sms.test.ts`, `seller-reminder.test.ts`: number passed through; blocked
-  outcome maps to `refused` / `skipped` as today.
-- Lead page: default picker value is 317 for a 317-history seller with no inbound; flag
-  off → provider default.
+- `tick.test.ts`: 317-history seller sends from 317; established-unavailable writes the
+  skipped run and pauses with `established_sender_unavailable`; default-source pause
+  reason unchanged.
+- `drip-status.test.ts`: the new reason buckets as `couldnt_send`; text is the generic
+  sentence.
+- `precall-sms.test.ts`, `seller-reminder.test.ts`: blocked → `refused` / `skipped`.
+- Composer (`sms-composer` RTL + `send-sms-stamped.test.ts`): untouched picker submits
+  no `from`; touched picker submits the pick; `unavailable` and `error` states never
+  auto-select a number and an untouched submit is blocked, including for an
+  identity-bearing body; **mounted-composer history change** — page loaded with KC
+  shown, a 317 text is then recorded, untouched submit sends from 317; flag off →
+  today's props, auto-fill and explicit default.
 - Existing suites for bulk queue, release, routing-v2 dispatch, rep SMS, inbox reply,
-  asked-offer backfill stay green **unchanged** (golden: flag off = today).
+  asked-offer backfill stay green **unchanged** (flag off = today).
 
-**Gate for the PR:** typecheck, unit, local SQL integration, delivery integration green;
-Claude review; Codex (`gpt-6-astra`) `APPROVE_MERGE: YES` at the current head; CI green.
+**PR gate:** typecheck, unit, local SQL integration, delivery integration green; Claude
+review; Codex (`gpt-6-astra`) `APPROVE_MERGE: YES` at the current head; CI green.
 
-## 7. Risks
+## 9. Risks
+1. **Campaign-less first text to a new-market seller still uses the KC default.** Nothing
+   maps a seller to a market. Mitigation: new-market first texts go through a campaign
+   with the local number (§12 decision 1).
+2. **Catalog lacks the new numbers; no successful refresh observed since 21:15 UTC.**
+   Until both rows are active no campaign can select them. §11 step 0.
+3. **A later campaign on another number** that includes the seller becomes their
+   established sender once it is sent. Intended ("last actually sent"); list hygiene.
+4. **Messaging blip** — §7.2; prevented by the runbook window.
+5. **Flag is per deployment**, not instant — §7.5.
+6. **Rotation purpose.** No public Sendillo guidance recommends rotating numbers and
+   their Terms prohibit "snowshoeing". What Sendillo actually advised is Jarrad's to
+   confirm with them (§12 decision 3); this plan makes rotation workable, it does not
+   assert that rotation is advised.
+7. **Resting numbers accumulate** — cost and catalog clutter; §6.4 a, PR C panel.
+8. **Rep-row filter** behaves differently on PostgREST than assumed → I1 on real
+   Postgres before merge.
 
-1. **Campaign-less first text to a new-market seller still uses the KC default.**
-   Nothing in Sandra maps a seller to a market. Mitigation: Indianapolis and Savannah
-   first texts go out through a campaign with the local number selected (already
-   supported). Flagged for Jarrad (§10).
-2. **The catalog does not contain the new numbers yet**, and the sync cron has missed
-   two runs. Until both rows exist and are `active`, no campaign can select them and
-   this change has nothing to follow. Rollout step 0.
-3. **A later KC campaign that includes an Indianapolis seller** texts them from the KC
-   number (campaign sender is explicit) and, being newest, becomes their established
-   sender. Campaign list hygiene; unchanged by this plan.
-4. **Messaging-status blip** — §5.2; unchanged from today.
-5. **Flag is per deployment**, not instant — §5.4.
-6. **PostgREST JSON filter** for rep exclusion behaves differently than assumed → I1
-   proves it on real Postgres before merge.
+## 10. Relation to the multi-number plan; slices
 
-## 8. Relation to the multi-number plan
-Untouched: every PR #971 table, trigger and RPC. Same rule as its evidence step 2b.
-Differences a future pinning build must absorb: (a) this keeps the existing
-contact + property sticky step first, the plan uses phone-wide inbound; (b) this has E2
-(any-status fallback) where the plan has commitments with a conflict state; (c) this
-holds on a catalog-inactive number where the plan's evidence skips a non-sendable one.
-When `resolve_sms_sender` is wired, this step and its flag are removed.
-
-## 9. Slices
+Untouched: every PR #971 table, trigger and RPC. Differences a future pinning build must
+absorb: (a) the existing contact + property sticky step stays first here, v7 uses
+phone-wide inbound; (b) E1 orders by send time, v7 evidence by `created_at`; (c) E2 has
+no conflict state; (d) eligibility is any catalog number here, pool + sendable + brand
+in v7; (e) a non-active number holds here, v7 evidence skips it; (f) nothing is stored
+here, v7 is immutable — incompatible with rotation as written.
 
 | PR | Content | Depends on |
 |---|---|---|
 | A | This plan doc | none |
-| B | `loadEstablishedSender` + resolver step + flag (off) + metadata stamp; drip pause reason; lead-page default; tests in §6 | none |
+| B | `loadEstablishedSender`, resolver step, flag (off), metadata stamp, drip pause reason + bucket, composer automatic sender, §8 tests | none |
+| C (optional) | Resting marker migration, picker/create/revive rule, numbers panel | none (independent of B) |
 
-No migration. Switch-on is an env change, not a PR.
+Switch-on is an env change, not a PR. Follow-ups, not planned here: (1) hold-and-retry
+on Sendillo messaging status / `invalid_campaign_sender` for all senders; (2) cause of
+the missed catalog refreshes on 2026-12-24.
 
-Follow-ups (not in B): (1) hold-and-retry on Sendillo `messagingStatus` for all senders;
-(2) find why `sendillo-health-snapshot` missed runs on 2026-12-24.
+## 11. Rollout
 
-## 10. Rollout
-
-0. **Catalog (no code).** Confirm `+13177323892` and `+19126419288` exist in
-   `provider_sender_numbers` with `status='active'`, `messaging_status` Active,
-   `attached_campaign` "Kansas City Metro SMS Outreach", `attached_brand` "BMH Group".
-   If the cron has not added them, find out why it stopped (Vercel cron log for
-   `/api/cron/sendillo-health-snapshot`); the Campaigns-page refresh is the manual
-   trigger. If a sync runs and they are still absent, Sendillo's purchased list is not
-   returning them: stop and resolve that first.
-1. Merge PR B, flag off. Check: production behaviour identical (no row carries
-   `metadata.senderSource`).
+0. **Catalog (no code).** Re-check that `+13177323892` and `+19126419288` exist with
+   `status` active, `messaging_status` Active, attached to "Kansas City Metro SMS
+   Outreach" / "BMH Group". If not: read the Vercel cron log for
+   `/api/cron/sendillo-health-snapshot` to learn whether it ran; the Campaigns-page
+   refresh is the manual trigger. If a refresh succeeds and they are still absent,
+   Sendillo's purchased list is not returning them: stop and resolve that first.
+1. Merge PR B, flag off. Check: no row carries `metadata.senderSource`.
 2. Jarrad creates the Indianapolis / Savannah campaigns with the local number as the
    campaign sender (his call and timing; nothing in this plan sends).
-3. **Pre-flip diff (read-only SQL).** List seller phones whose established sender ≠
-   `SENDILLO_FROM_NUMBER`. Expected: the August test phone, plus phones texted from
-   317/912. Anything else stops the flip.
-4. **Flip** `SMS_ESTABLISHED_SENDER_ENABLED=true` in Vercel production, redeploy. Any
-   time of day; it sends nothing by itself.
-5. **Checks, 24 h and 72 h.** Rows with `metadata.senderSource='established'`: every one
-   has `from_address` equal to that seller's previous number; zero outbound rows from the
-   KC default to a phone whose prior history is only 317/912; zero enrollments paused
-   `established_sender_unavailable`; `provider_failed` pause count not above baseline.
-6. **Rollback** — §5.4.
+3. **Pre-flip audit (read-only SQL), results written down before the flip:**
+   a. seller phones whose established sender ≠ `SENDILLO_FROM_NUMBER` — expected: the
+      August test phone (decision 4) and phones texted from 317/912;
+   b. queued/paused campaign-less seller-facing rows whose stamp ≠ that seller's
+      established sender — each gets leave/cancel (§7.4);
+   c. catalog `status` of every number that is anyone's established sender — any
+      non-active number means its sellers would pause at the flip: stop;
+   d. active enrollments and pending reminders due in the next 24 h for the phones in
+      (a), so the first affected sends are known in advance.
+   Anything unexpected stops the flip.
+4. **Flip** `SMS_ESTABLISHED_SENDER_ENABLED=true` in Vercel production and redeploy,
+   **after 21:00 America/Chicago**, so no seller text is in flight and the first affected
+   sends happen the next morning under watch.
+5. **Checks at the first send window, 24 h and 72 h**, scoped to rows written by drips
+   (`metadata.generated_by = 'sequence_tick'`), precall (`'norma_precall'`), reminders
+   (`metadata.kind = 'seller_appointment_reminder'`) and untouched-composer sends:
+   every row with `senderSource='established'` has `from_address` equal to that seller's
+   last sent number before it; no such row went from the default to a phone in audit
+   (a); zero enrollments paused `established_sender_unavailable`; `provider_failed`
+   pauses not above the pre-flip baseline. Campaign rows and deliberate picker
+   overrides are excluded from these assertions.
+6. **Rollback** — §7.5, including the two recovery lists.
 
-## 11. Jarrad decisions (default in brackets)
+Rotation needs none of the above steps per swap; it is §6.2 once PR B is on.
+
+## 12. Jarrad decisions (default in brackets)
 1. New-market first texts always go through a campaign with the local number; a
-   campaign-less first text still uses the KC number [accept for now].
-2. When a seller has been texted from two numbers, follow-ups use the newest one
-   [yes].
+   campaign-less first text to a never-texted seller still uses the KC number
+   [accept for now].
+2. When a seller has been texted from two numbers, follow-ups use the one last actually
+   sent from [yes].
+3. Rotation: confirm with Sendillo what they recommended and why; nothing public says to
+   rotate, and their Terms prohibit "snowshoeing" [Jarrad asks Sendillo].
+4. Old numbers after a swap: keep them resting so sellers keep one number; release only
+   after a quiet period he sets [keep; 90 days quiet]. Same default covers the one
+   August test phone staying on `+18162939379`.
+5. Buying and attaching numbers stays manual in Sendillo; Sandra gets no spend button
+   [manual]. Build the optional resting marker + numbers panel (PR C) [no, until the
+   number count makes it worth it].
+
+## 13. Change log
+**v2 (Codex round 1 + rotation requirement).**
+1. Composer: the untouched picker is no longer an explicit override; the sender is
+   resolved at submit time; unavailable/error never auto-select the default; empty-picker
+   auto-fill disabled under the flag; stale-page test added.
+2. "Newest" defined as last actually sent (`coalesce(sent_at, created_at)`), with
+   out-of-order release tests; decision 2 reworded.
+3. Sender selected separated from message permitted; the identity rule is explicitly
+   unchanged; E2 outcomes corrected; tests through send, queue, release and the real
+   caller bodies.
+4. E1/E2 computed from one statement; transition test.
+5. Outstanding-work audit with per-row disposition, recovery for flag-induced pauses and
+   skipped reminders, monitoring scoped to affected paths, flip moved outside send hours.
+Non-blocking: new pause reason bucketed for operators; pinning SQL statements narrowed
+and eligibility differences enumerated, other-brand test number disclosed; cached
+composer default handled by (1); production/provider facts labelled as dated
+observations and the cron finding reworded.
+Added: §6 rotation runbook, retirement options, optional PR C; pinning's immutability
+recorded as incompatible with rotation.
