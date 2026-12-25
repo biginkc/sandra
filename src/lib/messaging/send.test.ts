@@ -1546,3 +1546,335 @@ describe("releaseQueuedMessage — open stop-texting / hostile hold", () => {
     expect(outcome).toMatchObject({ status: "blocked_automated_suppressed", source: "open_confirm_hold" });
   });
 });
+
+describe("sendSmsToContact — established sender (SMS_ESTABLISHED_SENDER_ENABLED)", () => {
+  const KC = "+18165550145";
+  const LOCAL = "+13175550101";
+  const SAVANNAH = "+19125550102";
+  const OFF_CATALOG = "+16145550199";
+  const SELLER = CONTACT_ROW.phone_1;
+  const ORG = PROPERTY_ROW.org_id;
+  const BODY = "Hi, Mel with BMH here.";
+  type Row = Record<string, unknown>;
+  type Query = { table: string; op: "select" | "insert" | "update"; select: string; filters: Row; payload?: Row };
+
+  /** In-memory tables behind the few PostgREST calls the send path makes; records every query. */
+  function memoryDb(tables: Record<string, Row[]>, opts: { historyError?: string; catalogError?: string; afterHistory?: () => void } = {}) {
+    const queries: Query[] = [];
+    let nextId = 0;
+    const from = (table: string) => {
+      const query: Query = { table, op: "select", select: "", filters: {} };
+      queries.push(query);
+      const tests: Array<(row: Row) => boolean> = [];
+      const orders: Array<[string, boolean]> = [];
+      let max = Infinity;
+      const run = (): { data: Row[] | null; error: { message: string } | null } => {
+        const rows = (tables[table] ??= []);
+        if (query.op === "insert") {
+          const created = { id: `new-${++nextId}`, ...query.payload };
+          rows.push(created);
+          return { data: [created], error: null };
+        }
+        const isHistory = isHistoryQuery(query);
+        if (isHistory && opts.historyError) return { data: null, error: { message: opts.historyError } };
+        if (table === "provider_sender_numbers" && opts.catalogError) return { data: null, error: { message: opts.catalogError } };
+        const matched = rows.filter((row) => tests.every((test) => test(row)));
+        if (query.op === "update") {
+          matched.forEach((row) => Object.assign(row, query.payload));
+          return { data: matched, error: null };
+        }
+        matched.sort((a, b) => {
+          for (const [key, ascending] of orders) {
+            if (a[key] !== b[key]) return (String(a[key]) < String(b[key]) ? -1 : 1) * (ascending ? 1 : -1);
+          }
+          return 0;
+        });
+        const data = matched.slice(0, max).map((row) => ({
+          ...row,
+          repSms: (row.metadata as Row | null | undefined)?.repSms ?? null,
+        }));
+        if (isHistory) opts.afterHistory?.();
+        return { data, error: null };
+      };
+      const one = async () => {
+        const result = run();
+        return { data: result.data?.[0] ?? null, error: result.error };
+      };
+      const builder: Record<string, unknown> = {
+        select: (columns: string) => { query.select = columns; return builder; },
+        eq: (key: string, value: unknown) => { query.filters[key] = value; tests.push((row) => row[key] === value); return builder; },
+        in: (key: string, values: unknown[]) => { tests.push((row) => values.includes(row[key])); return builder; },
+        not: (key: string) => { tests.push((row) => row[key] != null); return builder; },
+        order: (key: string, o: { ascending: boolean }) => { orders.push([key, o.ascending]); return builder; },
+        limit: (n: number) => { max = n; return builder; },
+        insert: (payload: Row) => { query.op = "insert"; query.payload = payload; return builder; },
+        update: (payload: Row) => { query.op = "update"; query.payload = payload; return builder; },
+        maybeSingle: one,
+        single: one,
+        then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
+          Promise.resolve().then(run).then(resolve, reject),
+      };
+      return builder;
+    };
+    return { client: { from, rpc: vi.fn() } as never, queries, tables };
+  }
+  const isHistoryQuery = (query: Query) =>
+    query.table === "messages" && query.op === "select" && query.select.includes("sent_at");
+
+  let seq = 0;
+  function out(over: Row = {}): Row {
+    seq += 1;
+    return {
+      id: `hist-${String(seq).padStart(4, "0")}`, org_id: ORG, channel: "sms", direction: "outbound", provider: "sendillo",
+      from_address: LOCAL, to_address: SELLER, status: "delivered",
+      created_at: "2026-12-01T15:00:00+00:00", sent_at: "2026-12-01T15:00:01+00:00", metadata: null, ...over,
+    };
+  }
+  function inbound(to_address: string): Row {
+    return {
+      id: "in-1", org_id: ORG, channel: "sms", direction: "inbound", provider: "sendillo", status: "received",
+      contact_id: CONTACT_ID, property_id: PROPERTY_ID, from_address: SELLER, to_address, created_at: "2026-12-02T15:00:00+00:00",
+    };
+  }
+
+  async function run(
+    history: Row[],
+    o: {
+      input?: Partial<Parameters<typeof sendSmsToContact>[1]>;
+      flag?: string;
+      inactive?: string[];
+      tables?: Record<string, Row[]>;
+      db?: Parameters<typeof memoryDb>[1];
+    } = {},
+  ) {
+    vi.stubEnv("SENDILLO_ORG_ID", ORG);
+    vi.stubEnv("SMS_ESTABLISHED_SENDER_ENABLED", o.flag ?? "true");
+    const provider = {
+      ...fakeProvider(),
+      providerId: "sendillo",
+      getDefaultFromNumber: () => KC,
+      listPurchasedNumbers: vi.fn(),
+    };
+    vi.mocked(getMessagingProvider).mockReturnValue(provider);
+    const db = memoryDb({
+      contacts: [{ ...CONTACT_ROW }],
+      properties: [{ ...PROPERTY_ROW }],
+      messages: history,
+      provider_sender_numbers: [KC, LOCAL, SAVANNAH].map((phone_e164) => ({
+        org_id: ORG, provider: "sendillo", phone_e164, status: o.inactive?.includes(phone_e164) ? "inactive" : "active",
+      })),
+      ...o.tables,
+    }, o.db);
+    const outcome = await sendSmsToContact(db.client, {
+      origin: "manual", contactId: CONTACT_ID, propertyId: PROPERTY_ID, body: BODY,
+      requireStickyFrom: true, allowDefaultFromWhenNoSticky: true, ...o.input,
+    });
+    const inserted = db.queries.find((q) => q.table === "messages" && q.op === "insert")?.payload;
+    return {
+      outcome, provider, inserted, db,
+      metadata: inserted?.metadata as Row | undefined,
+      sentFrom: provider.sendSms.mock.calls[0]?.[0].from as string | undefined,
+      historyReads: db.queries.filter(isHistoryQuery).length,
+      catalogReads: db.queries.filter((q) => q.table === "provider_sender_numbers").length,
+    };
+  }
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("U1: flag off -> default, no history query, no stamp", async () => {
+    for (const flag of ["", "false"]) {
+      const r = await run([out()], { flag });
+      expect(r.sentFrom).toBe(KC);
+      expect(r.historyReads).toBe(0);
+      expect(r.catalogReads).toBe(1);
+      expect(Object.keys(r.metadata!)).toEqual(["providerAttempt"]);
+    }
+  });
+
+  it("U2: E1 on the local number -> local, stamped, catalog read once, caller metadata kept", async () => {
+    const r = await run([out({ id: "e1" })], { input: { metadata: { generated_by: "sequence_tick" } } });
+    expect(r.outcome.status).toBe("sent");
+    expect(r.sentFrom).toBe(LOCAL);
+    expect(r.inserted!.from_address).toBe(LOCAL);
+    expect(r.metadata).toMatchObject({
+      generated_by: "sequence_tick", providerAttempt: expect.any(Object),
+      senderSource: "established", senderEvidenceId: "e1", senderEvidenceTier: "E1",
+    });
+    expect(r.catalogReads).toBe(1);
+  });
+
+  it("U3: a sticky inbound wins and issues no history query", async () => {
+    const r = await run([out(), inbound(SAVANNAH)]);
+    expect(r.sentFrom).toBe(SAVANNAH);
+    expect(r.historyReads).toBe(0);
+    expect(r.metadata).toMatchObject({ senderSource: "sticky" });
+    expect(r.metadata).not.toHaveProperty("senderEvidenceId");
+  });
+
+  it("U4: an explicit from wins and issues no history query", async () => {
+    const r = await run([out()], { input: { from: SAVANNAH } });
+    expect(r.sentFrom).toBe(SAVANNAH);
+    expect(r.historyReads).toBe(0);
+    expect(r.metadata).toMatchObject({ senderSource: "explicit" });
+  });
+
+  it("U5: a campaign Delivery sender wins", async () => {
+    const r = await run([out()], {
+      input: { campaignId: "camp-1" },
+      tables: {
+        campaigns: [{ id: "camp-1", status: "active" }],
+        campaign_delivery_settings: [{ campaign_id: "camp-1", provider: "sendillo", sender_number: SAVANNAH, from_address: SAVANNAH }],
+      },
+    });
+    expect(r.sentFrom).toBe(SAVANNAH);
+    expect(r.historyReads).toBe(0);
+    expect(r.metadata).toMatchObject({ senderSource: "campaign" });
+  });
+
+  it("U6: only rep rows on another number -> default", async () => {
+    const r = await run([out({ metadata: { repSms: { actorUserId: "u1" } } })]);
+    expect(r.sentFrom).toBe(KC);
+    expect(r.metadata).toMatchObject({ senderSource: "default" });
+    expect(r.catalogReads).toBe(1);
+  });
+
+  it("U7: a newer row from a non-catalog number is ignored", async () => {
+    const r = await run([
+      out(),
+      out({ from_address: OFF_CATALOG, created_at: "2026-12-05T15:00:00+00:00", sent_at: "2026-12-05T15:00:01+00:00" }),
+    ]);
+    expect(r.sentFrom).toBe(LOCAL);
+  });
+
+  it.each(["queued", "pending", "failed"])("U8: only a %s row on the local number -> local (E2)", async (status) => {
+    const r = await run([out({ status, sent_at: null })]);
+    expect(r.sentFrom).toBe(LOCAL);
+    expect(r.metadata).toMatchObject({ senderSource: "established", senderEvidenceTier: "E2" });
+  });
+
+  it("U9: an older delivered KC row beats a newer failed local row", async () => {
+    const r = await run([
+      out({ from_address: KC }),
+      out({ status: "failed", created_at: "2026-12-05T15:00:00+00:00", sent_at: null }),
+    ]);
+    expect(r.sentFrom).toBe(KC);
+    expect(r.metadata).toMatchObject({ senderSource: "established", senderEvidenceTier: "E1" });
+  });
+
+  it("U10: delivered KC, then delivered local -> local", async () => {
+    const r = await run([
+      out({ from_address: KC }),
+      out({ created_at: "2026-12-05T15:00:00+00:00", sent_at: "2026-12-05T15:00:01+00:00" }),
+    ]);
+    expect(r.sentFrom).toBe(LOCAL);
+  });
+
+  it.each([
+    ["U11", KC, LOCAL],
+    ["U12", LOCAL, KC],
+  ])("%s: out-of-order release, created Monday and sent Wednesday (%s) beats created and sent Tuesday (%s)", async (_id, released, tuesday) => {
+    const r = await run([
+      out({ from_address: released, created_at: "2026-11-30T15:00:00+00:00", sent_at: "2026-12-02T15:00:00+00:00" }),
+      out({ from_address: tuesday, created_at: "2026-12-01T15:00:00+00:00", sent_at: "2026-12-01T15:00:01+00:00" }),
+    ]);
+    expect(r.sentFrom).toBe(released);
+  });
+
+  it("U13: a legacy sent row with null sent_at ranks by created_at", async () => {
+    const r = await run([
+      out({ from_address: KC, status: "sent", created_at: "2026-12-01T15:00:00+00:00", sent_at: "2026-12-01T15:00:01+00:00" }),
+      out({ status: "sent", created_at: "2026-12-03T15:00:00+00:00", sent_at: null }),
+    ]);
+    expect(r.sentFrom).toBe(LOCAL);
+  });
+
+  it.each([true, false])("U14: a catalog-inactive established number blocks, default never used (queueOnly=%s)", async (queueOnly) => {
+    const r = await run([out()], { inactive: [LOCAL], input: { queueOnly } });
+    expect(r.outcome).toMatchObject({
+      status: "blocked_no_approved_sender", senderSource: "established", reason: expect.stringContaining(LOCAL),
+    });
+    expect(r.provider.sendSms).not.toHaveBeenCalled();
+    expect(r.inserted).toBeUndefined();
+  });
+
+  it("U14: also blocks (never db_error) for a caller that sets neither sticky flag", async () => {
+    const r = await run([out()], { inactive: [LOCAL], input: { requireStickyFrom: false, allowDefaultFromWhenNoSticky: false } });
+    expect(r.outcome).toMatchObject({ status: "blocked_no_approved_sender", senderSource: "established" });
+  });
+
+  it("a default-source block keeps its old shape: no senderSource", async () => {
+    const r = await run([], { inactive: [KC] });
+    expect(r.outcome).toEqual({
+      status: "blocked_no_approved_sender", reason: "no approved sender for first-touch sequence send",
+    });
+  });
+
+  it.each([
+    ["history error", { db: { historyError: "read timeout" } }, 1],
+    ["catalog error", { db: { catalogError: "read timeout" } }, 1],
+    ["500 rows", {}, 500],
+  ] as const)("U15: %s -> prefixed db_error, default never used", async (_label, o, count) => {
+    const r = await run(Array.from({ length: count }, () => out()), o);
+    expect(r.outcome.status).toBe("db_error");
+    expect((r.outcome as { error: string }).error).toMatch(/^established sender lookup failed:/);
+    expect(r.provider.sendSms).not.toHaveBeenCalled();
+    expect(r.inserted).toBeUndefined();
+  });
+
+  it("U16: no history -> default, stamped", async () => {
+    const r = await run([]);
+    expect(r.sentFrom).toBe(KC);
+    expect(r.historyReads).toBe(1);
+    expect(r.metadata).toMatchObject({ senderSource: "default" });
+  });
+
+  it("U17: a sticky-only caller never reaches the step", async () => {
+    const r = await run([out()], { input: { allowDefaultFromWhenNoSticky: false } });
+    expect(r.outcome).toMatchObject({ status: "db_error", error: expect.stringContaining("No sticky sending number") });
+    expect(r.historyReads).toBe(0);
+  });
+
+  it("U18: queueOnly stamps the row with the local number and the evidence", async () => {
+    const r = await run([out({ id: "e1" })], { input: { queueOnly: true, metadata: { note: "keep" } } });
+    expect(r.outcome.status).toBe("queued");
+    expect(r.inserted).toMatchObject({ status: "queued", from_address: LOCAL });
+    expect(r.metadata).toEqual({
+      note: "keep", sendOrigin: "manual", senderSource: "established", senderEvidenceId: "e1", senderEvidenceTier: "E1",
+    });
+    const off = await run([out()], { flag: "", input: { queueOnly: true } });
+    expect(off.inserted).toMatchObject({ from_address: KC });
+    expect(off.metadata).toEqual({ sendOrigin: "manual" });
+  });
+
+  it("U19: history for a different phone of the same contact -> default", async () => {
+    const r = await run([out({ to_address: "+13175550188", contact_id: CONTACT_ID })]);
+    expect(r.sentFrom).toBe(KC);
+  });
+
+  it("U20: one history statement, so a queued -> sent transition can never hide the history", async () => {
+    for (const status of ["queued", "sent"]) {
+      const r = await run([out({ status, sent_at: null })]);
+      expect(r.sentFrom).toBe(LOCAL);
+      expect(r.historyReads).toBe(1);
+    }
+    const moving = out({ status: "queued", sent_at: null });
+    const r = await run([moving], { db: { afterHistory: () => { moving.status = "sent"; } } });
+    expect(r.sentFrom).toBe(LOCAL);
+    expect(r.historyReads).toBe(1);
+  });
+
+  it("a rep SMS send is not stamped", async () => {
+    const metadata = { repSms: { actorUserId: "u1" } };
+    const r = await run([], { input: { from: SAVANNAH, metadata } });
+    expect(r.outcome.status).toBe("sent");
+    expect(Object.keys(r.metadata!).sort()).toEqual(["providerAttempt", "repSms"]);
+  });
+
+  it("the opening-identity rule still applies to the selected pair", async () => {
+    const plain = { input: { body: "Checking back on the house." } };
+    expect((await run([out()], plain)).sentFrom).toBe(LOCAL);
+    const refused = await run([out({ status: "failed", sent_at: null })], plain);
+    expect(refused.outcome).toMatchObject({ status: "db_error", error: expect.stringContaining("Mel with BMH") });
+    expect(refused.provider.sendSms).not.toHaveBeenCalled();
+  });
+});

@@ -29,6 +29,8 @@ import {
 
 const FIRST_TOUCH_SENDER_PAUSE_REASON =
   "no approved sender for first-touch sequence send";
+/** The number this seller already knows is not active; the drip holds rather than switch numbers. */
+const ESTABLISHED_SENDER_PAUSE_REASON = "established_sender_unavailable";
 
 /**
  * Single-enrollment processor — called by the `/api/cron/sequence-tick`
@@ -843,6 +845,10 @@ export async function processEnrollmentTick(
         return { status: "paused", enrollmentId: enrollment.id, reason: "no_phone" };
       }
       case "blocked_no_approved_sender": {
+        const pauseReason =
+          outcome.senderSource === "established"
+            ? ESTABLISHED_SENDER_PAUSE_REASON
+            : FIRST_TOUCH_SENDER_PAUSE_REASON;
         const runError = await markRunSkipped(client, claim.id, "provider_failed", "not_attempted");
         if (runError) {
           return failAfterRunWrite(client, enrollment.id, runError, "Sender-selection bookkeeping failed");
@@ -850,7 +856,7 @@ export async function processEnrollmentTick(
         const pauseError = await pauseEnrollment(
           client,
           enrollment.id,
-          FIRST_TOUCH_SENDER_PAUSE_REASON,
+          pauseReason,
           false,
         );
         if (pauseError) {
@@ -859,7 +865,7 @@ export async function processEnrollmentTick(
         return {
           status: "paused",
           enrollmentId: enrollment.id,
-          reason: FIRST_TOUCH_SENDER_PAUSE_REASON,
+          reason: pauseReason,
         };
       }
       case "blocked_sequence_authorization": {

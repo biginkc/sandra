@@ -18,9 +18,18 @@ import { checkQuietHours, type QuietHoursCheck } from "./quiet-hours";
 import {
   getSenderInventoryState,
   loadCampaignDeliverySettings,
+  loadSenderCatalog,
   providerSupportsSenderInventory,
+  senderInventoryStateFromCatalog,
+  type SenderCatalogRow,
   type SenderInventoryState,
 } from "./delivery";
+import {
+  ESTABLISHED_SENDER_LOOKUP_ERROR_PREFIX,
+  isEstablishedSenderEnabled,
+  loadEstablishedSender,
+  type EstablishedSender,
+} from "./established-sender";
 import { isSmsPhoneSuppressed } from "./opt-out-phone";
 import type { MessagingProvider } from "./types";
 import { getMessagingProvider } from "./registry";
@@ -335,6 +344,8 @@ export type SendSmsOutcome =
   | {
       status: "blocked_no_approved_sender";
       reason: string;
+      /** The seller's established number exists but is not active; no other number was tried. */
+      senderSource?: "established";
     }
   | {
       status: "blocked_no_phone";
@@ -922,6 +933,7 @@ async function sendSmsToContactInner(
       body: input.body,
       metadata: {
         ...(inputMetadata ?? {}),
+        ...senderStampFor(input, fromResolution.senderStamp),
         providerAttempt: {
           pendingAt,
           maxPendingMs: PROVIDER_PENDING_STALE_MS,
@@ -1658,6 +1670,7 @@ async function queueForLater(
   // enqueue time and read back at release.
   const metadataWithOrigin: Json = {
     ...(readMetadataRecord(input.metadata ?? null) ?? {}),
+    ...senderStampFor(input, fromResolution.senderStamp),
     sendOrigin: input.origin,
     ...(input.requiresOpeningIdentity
       ? { openingIdentityRequired: true }
@@ -2842,9 +2855,26 @@ type ResolveFromArgs = {
   allowDefaultFromWhenNoSticky: boolean;
 };
 
+type SenderSource = "explicit" | "sticky" | "campaign" | "established" | "default";
+
+/** What the resolver decided, stored on the row for the rollout audit. Nothing reads it to send. */
+type SenderStamp = {
+  senderSource: SenderSource;
+  senderEvidenceId?: string;
+  senderEvidenceTier?: EstablishedSender["tier"];
+};
+
 type ResolveFromResult =
-  | { ok: true; fromAddress: string | null }
+  /** `senderStamp` is null while SMS_ESTABLISHED_SENDER_ENABLED is off. */
+  | { ok: true; fromAddress: string | null; senderStamp: SenderStamp | null }
   | { ok: false; outcome: SendSmsOutcome };
+
+/** Rep texts carry their own sender record (`metadata.repSms`) and are never stamped. */
+function senderStampFor(input: SendSmsInput, stamp: SenderStamp | null): Partial<SenderStamp> {
+  const isRepSms =
+    Boolean(input.repSmsReceipt) || readMetadataRecord(input.metadata ?? null)?.repSms != null;
+  return stamp && !isRepSms ? stamp : {};
+}
 
 async function resolveOutboundFromAddress(
   supabase: SupabaseClient<Database>,
@@ -2865,7 +2895,10 @@ async function resolveOutboundFromAddress(
   }
   const supportsInventory = providerSupportsSenderInventory(args.provider);
   let fromAddress: string | null = null;
-  let fromSource: "explicit" | "sticky" | "campaign" | "default" | null = null;
+  let fromSource: SenderSource | null = null;
+  const establishedSenderEnabled = isEstablishedSenderEnabled();
+  let established: EstablishedSender | null = null;
+  let catalog: SenderCatalogRow[] | null = null;
 
   if (args.explicitFrom && args.explicitFrom.trim()) {
     fromAddress = normalizePhone(args.explicitFrom) ?? args.explicitFrom.trim();
@@ -2907,6 +2940,41 @@ async function resolveOutboundFromAddress(
       }
     }
 
+    // Before the provider default: the number this seller already knows. A
+    // failed lookup fails the send; it never falls through to the default.
+    if (
+      !fromAddress &&
+      establishedSenderEnabled &&
+      supportsInventory &&
+      (args.allowDefaultFromWhenNoSticky || !args.requireStickyFrom)
+    ) {
+      try {
+        catalog = await loadSenderCatalog(supabase, args.orgId, args.provider.providerId);
+      } catch (e) {
+        return {
+          ok: false,
+          outcome: {
+            status: "db_error",
+            error: `${ESTABLISHED_SENDER_LOOKUP_ERROR_PREFIX} ${e instanceof Error ? e.message : String(e)}`,
+          },
+        };
+      }
+      const lookup = await loadEstablishedSender(supabase, {
+        orgId: args.orgId,
+        providerId: args.provider.providerId,
+        toAddress: args.toAddress,
+        catalog,
+      });
+      if (!lookup.ok) {
+        return { ok: false, outcome: { status: "db_error", error: lookup.error } };
+      }
+      if (lookup.sender) {
+        established = lookup.sender;
+        fromAddress = lookup.sender.number;
+        fromSource = "established";
+      }
+    }
+
     if (
       !fromAddress &&
       (args.allowDefaultFromWhenNoSticky ||
@@ -2942,12 +3010,14 @@ async function resolveOutboundFromAddress(
 
     let inventory: SenderInventoryState;
     try {
-      inventory = await getSenderInventoryState(
-        supabase,
-        args.orgId,
-        args.provider.providerId,
-        fromAddress,
-      );
+      inventory = catalog
+        ? senderInventoryStateFromCatalog(catalog, fromAddress)
+        : await getSenderInventoryState(
+            supabase,
+            args.orgId,
+            args.provider.providerId,
+            fromAddress,
+          );
     } catch (e) {
       return {
         ok: false,
@@ -2964,6 +3034,16 @@ async function resolveOutboundFromAddress(
           : inventory.state === "inactive"
             ? "the sender is no longer active"
             : "the sender is not in the approved sender inventory";
+      if (fromSource === "established") {
+        return {
+          ok: false,
+          outcome: {
+            status: "blocked_no_approved_sender",
+            senderSource: "established",
+            reason: `Cannot send from ${fromAddress}: ${detail} for provider ${args.provider.providerId}.`,
+          },
+        };
+      }
       if (args.allowDefaultFromWhenNoSticky && fromSource === "default") {
         return {
           ok: false,
@@ -2983,7 +3063,16 @@ async function resolveOutboundFromAddress(
     }
   }
 
-  return { ok: true, fromAddress };
+  const senderStamp: SenderStamp | null =
+    establishedSenderEnabled && fromSource
+      ? {
+          senderSource: fromSource,
+          ...(established
+            ? { senderEvidenceId: established.evidenceId, senderEvidenceTier: established.tier }
+            : {}),
+        }
+      : null;
+  return { ok: true, fromAddress, senderStamp };
 }
 
 async function loadLatestInboundBusinessNumber(
