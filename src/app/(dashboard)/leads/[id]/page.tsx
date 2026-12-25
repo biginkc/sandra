@@ -32,8 +32,10 @@ import {
   getConsentStateStrict,
   type ConsentState,
 } from "@/lib/messaging/consent";
+import { isEstablishedSenderEnabled } from "@/lib/messaging/established-sender";
 import { isSmsPhoneSuppressed } from "@/lib/messaging/opt-out-phone";
 import { getMessagingProvider } from "@/lib/messaging/registry";
+import { loadAutomaticSender } from "@/lib/messaging/send";
 import { formatPhoneDisplay } from "@/lib/phone-format";
 import {
   selectBestSmsPhone,
@@ -697,6 +699,24 @@ export default async function LeadDetailPage({
     : homeownerSmsPhone;
   const inlineReplyFromNumber =
     latestHomeownerSmsRoute?.businessPhone ?? preferredFromNumber;
+  // Flag on: neither box submits a number the page filled in. The server picks
+  // it at submit time; these are only what it would pick now, per phone.
+  const automaticSenderFor = (toAddress: string | null) =>
+    isEstablishedSenderEnabled() && !isAcquisitionMember && homeownerContactId && toAddress
+      ? loadAutomaticSender(supabase, {
+          orgId: lead.org_id,
+          contactId: homeownerContactId,
+          propertyId: lead.id,
+          toAddress,
+        })
+      : null;
+  const composerSenderPromise = automaticSenderFor(homeownerSmsPhone);
+  const automaticSendersPromise = Promise.all([
+    composerSenderPromise,
+    inlineReplyPhone === homeownerSmsPhone
+      ? composerSenderPromise
+      : automaticSenderFor(inlineReplyPhone),
+  ]);
   const inlineReplyPhoneUnavailableMessage =
     latestHomeownerSmsRoute && inlineRoutePhoneChoice?.lineType === "landline"
       ? "This thread number is saved as a landline — use a mobile number for SMS."
@@ -737,6 +757,7 @@ export default async function LeadDetailPage({
     viewerPrefs,
   ] = settledCoreReads;
   const inlinePhoneSuppressionResult = await inlineSmsPhoneSuppressionPromise;
+  const [composerSender, inlineReplySender] = await automaticSendersPromise;
   const initialVoicemailDrops = await voicemailDropsPromise;
   // loadIntegrationPrefs supplies the persisted timezone when available and
   // keeps the historical Chicago fallback for unset or invalid preferences.
@@ -929,6 +950,7 @@ export default async function LeadDetailPage({
           homeownerPhone={homeownerSmsPhone}
           homeownerName={homeownerName}
           preferredFromNumber={preferredFromNumber}
+          automaticSender={composerSender}
           templates={templateOptions}
         />}</fieldset>
       </SmsEntryPointGate>
@@ -1222,6 +1244,7 @@ export default async function LeadDetailPage({
                   homeownerPhone={inlineReplyPhone}
                   replyToPhone={inlineReplyPhone}
                   preferredFromNumber={inlineReplyFromNumber}
+                  automaticSender={inlineReplySender}
                   inboundMessageId={newestInboundMessageId}
                   phoneUnavailableMessage={inlineReplyPhoneUnavailableMessage}
                   footerAction={

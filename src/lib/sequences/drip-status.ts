@@ -56,7 +56,7 @@ export function dripBucket(input: {
   if (input.status === "active") return "waiting";
   if (input.status === "paused") {
     if (["inbound_reply", "rep_sms_human_takeover"].includes(input.pause_reason ?? "")) return "replied";
-    if (["provider_failed", "reconciliation_required", "template_missing", "step_misconfigured", "timezone_unconfirmed", "no_phone", "no_approved_sender", "no approved sender for first-touch sequence send"].includes(input.pause_reason ?? "")) return "couldnt_send";
+    if (["provider_failed", "reconciliation_required", "template_missing", "step_misconfigured", "timezone_unconfirmed", "no_phone", "no_approved_sender", "established_sender_unavailable", "no approved sender for first-touch sequence send"].includes(input.pause_reason ?? "")) return "couldnt_send";
   }
   if (input.status === "opted_out" || (input.status === "completed" && input.canceled)) return "stopped";
   if (input.status === "completed" && !input.inboundAfterLastRun) return "finished_no_reply";

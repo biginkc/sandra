@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { releaseQueuedMessage, sendSmsToContact } from "@/lib/messaging/send";
 import { recordConsentEvent } from "@/lib/messaging/consent";
+import { loadEstablishedSender } from "@/lib/messaging/established-sender";
 import {
   applyPhoneLevelOptOut,
   recordSmsPhoneSuppression,
@@ -10,8 +11,15 @@ import {
   getMockMessageLog,
   resetMockState,
 } from "@/lib/messaging/providers/mock";
+import { SELLER_REMINDER_COPY } from "@/lib/my-leads/seller-reminder-copy";
+import { buildSellerReminderBody } from "@/lib/my-leads/seller-reminder";
+import { sendNormaPrecallSms } from "@/lib/norma/precall-sms";
 import { createTestClient } from "@tests/integration/client";
-import { getCanonicalTestOrgId } from "@tests/integration/fixtures/multi-user";
+import {
+  getCanonicalTestOrgId,
+  seedTwoOrgs,
+  TEST_ORG_B_ID,
+} from "@tests/integration/fixtures/multi-user";
 import {
   MOCK_SENDER_PRIMARY,
   MOCK_SENDER_SECONDARY,
@@ -2071,5 +2079,239 @@ describe("sendSmsToContact (integration)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// ----------------------------------------------------------------------------
+// Established sender (SMS_ESTABLISHED_SENDER_ENABLED). The mock provider's env
+// default is MOCK_SENDER_PRIMARY; MOCK_SENDER_SECONDARY plays the local number.
+// ----------------------------------------------------------------------------
+describe("established sender (integration)", () => {
+  const SELLER = "+13175550101";
+  const DEFAULT = MOCK_SENDER_PRIMARY;
+  const LOCAL = MOCK_SENDER_SECONDARY;
+  const IDENTITY_FREE = "Checking back on the house, any update?";
+  const WITH_IDENTITY = "Hi, Mel with BMH checking back on the house.";
+  const stickyThenDefault = {
+    requireStickyFrom: true,
+    allowDefaultFromWhenNoSticky: true,
+  } as const;
+
+  beforeEach(async () => {
+    resetMockState();
+    await resetTenantTables(supabase);
+    await seedSenderCatalog(supabase, await getOrgId(), [DEFAULT, LOCAL]);
+    process.env.SENDILLO_ORG_ID = await getOrgId();
+    process.env.SMS_ESTABLISHED_SENDER_ENABLED = "true";
+  });
+
+  afterEach(() => {
+    delete process.env.SMS_ESTABLISHED_SENDER_ENABLED;
+    if (ORIGINAL_ENV.SENDILLO_ORG_ID === undefined) delete process.env.SENDILLO_ORG_ID;
+    else process.env.SENDILLO_ORG_ID = ORIGINAL_ENV.SENDILLO_ORG_ID;
+  });
+
+  async function insertHistory(row: {
+    from: string;
+    status?: string;
+    createdAt?: string;
+    sentAt?: string | null;
+    id?: string;
+    orgId?: string;
+    metadata?: { repSms: { actorUserId: string } };
+  }): Promise<string> {
+    const { data, error } = await supabase
+      .from("messages")
+      .insert({
+        ...(row.id ? { id: row.id } : {}),
+        org_id: row.orgId ?? (await getOrgId()),
+        channel: "sms",
+        direction: "outbound",
+        status: row.status ?? "delivered",
+        provider: "mock",
+        from_address: row.from,
+        to_address: SELLER,
+        body: "synthetic history row",
+        created_at: row.createdAt ?? "2026-07-01T15:00:00.000Z",
+        sent_at: row.sentAt === undefined ? "2026-07-01T15:00:01.000Z" : row.sentAt,
+        metadata: row.metadata ?? null,
+      })
+      .select("id")
+      .single();
+    expect(error).toBeNull();
+    return data!.id;
+  }
+
+  const load = async () =>
+    loadEstablishedSender(supabase, {
+      orgId: await getOrgId(),
+      providerId: "mock",
+      toAddress: SELLER,
+    });
+
+  function expectIdentityRefusal(outcome: Awaited<ReturnType<typeof sendSmsToContact>>) {
+    expect(outcome.status).toBe("db_error");
+    if (outcome.status === "db_error") {
+      expect(outcome.error).toMatch(/Opening SMS must identify the sender/i);
+    }
+  }
+
+  it("I1: a rep row is not a candidate, a row without the repSms key is", async () => {
+    await insertHistory({ from: LOCAL, metadata: { repSms: { actorUserId: "synthetic-rep" } } });
+    expect(await load()).toEqual({ ok: true, sender: null });
+
+    const id = await insertHistory({ from: DEFAULT, createdAt: "2026-06-01T15:00:00.000Z", sentAt: "2026-06-01T15:00:01.000Z" });
+    expect(await load()).toEqual({
+      ok: true,
+      sender: { number: DEFAULT, evidenceId: id, tier: "E1", catalogStatus: "active" },
+    });
+  });
+
+  it("I2: equal sent_at is broken by created_at, then by id", async () => {
+    const sentAt = "2026-07-01T18:00:00.000Z";
+    await insertHistory({ id: "ffffffff-0000-4000-8000-000000000001", from: DEFAULT, createdAt: "2026-07-01T14:00:00.000Z", sentAt });
+    await insertHistory({ id: "11111111-0000-4000-8000-000000000001", from: LOCAL, createdAt: "2026-07-01T15:00:00.000Z", sentAt });
+    expect(await load()).toMatchObject({ sender: { number: LOCAL, evidenceId: "11111111-0000-4000-8000-000000000001" } });
+
+    await insertHistory({ id: "22222222-0000-4000-8000-000000000001", from: DEFAULT, createdAt: "2026-07-01T15:00:00.000Z", sentAt });
+    expect(await load()).toMatchObject({ sender: { number: DEFAULT, evidenceId: "22222222-0000-4000-8000-000000000001" } });
+  });
+
+  it("I3: another org's rows to the same phone are not candidates", async () => {
+    await seedTwoOrgs(supabase);
+    await insertHistory({ from: LOCAL, orgId: TEST_ORG_B_ID });
+    expect(await load()).toEqual({ ok: true, sender: null });
+  });
+
+  it("I5: delivered local opener + identity-free body: refused with the flag off, sent from the local number with it on", async () => {
+    await withSafeSendWindow(async () => {
+      const { contactId, propertyId } = await seed({ phone: SELLER, withConsent: true });
+      const evidenceId = await insertHistory({ from: LOCAL });
+      const send = (body: string, queueOnly: boolean) =>
+        sendSmsToContact(supabase, { origin: "manual", contactId, propertyId, body, queueOnly, ...stickyThenDefault });
+
+      process.env.SMS_ESTABLISHED_SENDER_ENABLED = "false";
+      expectIdentityRefusal(await send(IDENTITY_FREE, false));
+      expectIdentityRefusal(await send(IDENTITY_FREE, true));
+      expect(getMockMessageLog()).toHaveLength(0);
+
+      process.env.SMS_ESTABLISHED_SENDER_ENABLED = "true";
+      const queued = await send(`${IDENTITY_FREE} (queued)`, true);
+      expect(queued.status).toBe("queued");
+      if (queued.status !== "queued") return;
+      const { data: queuedRow } = await supabase
+        .from("messages")
+        .select("from_address, metadata")
+        .eq("id", queued.messageId)
+        .single();
+      expect(queuedRow?.from_address).toBe(LOCAL);
+      expect(queuedRow?.metadata).toMatchObject({
+        sendOrigin: "manual",
+        senderSource: "established",
+        senderEvidenceId: evidenceId,
+        senderEvidenceTier: "E1",
+      });
+
+      expect((await releaseQueuedMessage(supabase, queued.messageId)).status).toBe("sent");
+      expect(getMockMessageLog().at(-1)?.input.from).toBe(LOCAL);
+
+      expect((await send(IDENTITY_FREE, false)).status).toBe("sent");
+      expect(getMockMessageLog().at(-1)?.input.from).toBe(LOCAL);
+      expect(getMockMessageLog()).toHaveLength(2);
+    });
+  });
+
+  it.each(["queued", "pending", "failed"])(
+    "I6: a %s local opener selects the local number but does not weaken the identity rule",
+    async (status) => {
+      await withSafeSendWindow(async () => {
+        const { contactId, propertyId } = await seed({ phone: SELLER, withConsent: true });
+        await insertHistory({ from: LOCAL, status, sentAt: null });
+        const send = (body: string, queueOnly: boolean) =>
+          sendSmsToContact(supabase, { origin: "manual", contactId, propertyId, body, queueOnly, ...stickyThenDefault });
+
+        expectIdentityRefusal(await send(IDENTITY_FREE, false));
+        expectIdentityRefusal(await send(IDENTITY_FREE, true));
+        const { data: stamped, error } = await supabase
+          .from("messages")
+          .insert({
+            channel: "sms",
+            direction: "outbound",
+            status: "queued",
+            provider: "mock",
+            contact_id: contactId,
+            property_id: propertyId,
+            from_address: LOCAL,
+            to_address: SELLER,
+            body: IDENTITY_FREE,
+          })
+          .select("id")
+          .single();
+        expect(error).toBeNull();
+        expectIdentityRefusal(await releaseQueuedMessage(supabase, stamped!.id));
+        expect(getMockMessageLog()).toHaveLength(0);
+
+        const queued = await send(`${WITH_IDENTITY} (queued)`, true);
+        expect(queued.status).toBe("queued");
+        if (queued.status !== "queued") return;
+        expect((await releaseQueuedMessage(supabase, queued.messageId)).status).toBe("sent");
+        expect(getMockMessageLog().at(-1)?.input.from).toBe(LOCAL);
+      });
+    },
+  );
+
+  it("I6: an identity-bearing body goes out immediately from the attempted local number", async () => {
+    await withSafeSendWindow(async () => {
+      const { contactId, propertyId } = await seed({ phone: SELLER, withConsent: true });
+      await insertHistory({ from: LOCAL, status: "failed", sentAt: null });
+      const outcome = await sendSmsToContact(supabase, {
+        origin: "manual", contactId, propertyId, body: WITH_IDENTITY, ...stickyThenDefault,
+      });
+      expect(outcome.status).toBe("sent");
+      expect(getMockMessageLog().at(-1)?.input.from).toBe(LOCAL);
+    });
+  });
+
+  it.each([
+    ["E1", "delivered"],
+    ["E2", "failed"],
+  ] as const)("I7: drip, Norma precall and reminder bodies against %s history", async (tier, status) => {
+    await withSafeSendWindow(async () => {
+      const { contactId, propertyId } = await seed({ phone: SELLER, withConsent: true });
+      await insertHistory({ from: LOCAL, status, sentAt: status === "delivered" ? undefined : null });
+
+      const drip = await sendSmsToContact(supabase, {
+        origin: "automated",
+        contactId,
+        propertyId,
+        body: IDENTITY_FREE,
+        metadata: { generated_by: "sequence_tick" },
+        ...stickyThenDefault,
+      });
+      const precall = await sendNormaPrecallSms(
+        supabase,
+        { id: crypto.randomUUID(), org_id: await getOrgId(), property_id: propertyId, contact_id: contactId, phone_e164: SELLER },
+        { enabled: true },
+      );
+      const reminder = await sendSmsToContact(supabase, {
+        origin: "manual",
+        contactId,
+        propertyId,
+        body: buildSellerReminderBody(SELLER_REMINDER_COPY!, { firstName: "Integration", localTime: "3:00 PM" }),
+        metadata: { kind: "seller_appointment_reminder" },
+      });
+
+      if (tier === "E1") {
+        expect(drip.status).toBe("sent");
+        expect(precall).toEqual({ status: "sent", detail: "sent" });
+        expect(reminder.status).toBe("sent");
+        expect(getMockMessageLog().map((entry) => entry.input.from)).toEqual([LOCAL, LOCAL, LOCAL]);
+      } else {
+        expectIdentityRefusal(drip);
+        expect(precall).toEqual({ status: "failed", detail: "db_error" });
+        expectIdentityRefusal(reminder);
+        expect(getMockMessageLog()).toHaveLength(0);
+      }
+    });
   });
 });

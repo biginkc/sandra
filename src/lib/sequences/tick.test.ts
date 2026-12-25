@@ -261,6 +261,7 @@ describe("processEnrollmentTick — advancement persistence", () => {
     const enrollment: Record<string, unknown> = { ...BASE_ENROLLMENT };
     let claimed = false;
     const countQueries: Array<Record<string, unknown>> = [];
+    const runUpdates: Array<Record<string, unknown>> = [];
     const from = vi.fn((table: string) => {
       let operation = "select";
       let payload: Record<string, unknown> = {};
@@ -315,7 +316,12 @@ describe("processEnrollmentTick — advancement persistence", () => {
       builder.neq = (key: string, value: unknown) => { filters[`neq_${key}`] = value; return builder; };
       builder.gt = (key: string, value: unknown) => { filters[`gt_${key}`] = value; return builder; };
       builder.insert = (value: Record<string, unknown>) => { operation = "insert"; payload = value; return builder; };
-      builder.update = (value: Record<string, unknown>) => { operation = "update"; payload = value; return builder; };
+      builder.update = (value: Record<string, unknown>) => {
+        operation = "update";
+        payload = value;
+        if (table === "sequence_step_runs") runUpdates.push(value);
+        return builder;
+      };
       builder.maybeSingle = builder.single = () => Promise.resolve(result());
       builder.then = (resolve: (value: ReturnType<typeof result>) => unknown) => resolve(result());
       return builder;
@@ -328,6 +334,7 @@ describe("processEnrollmentTick — advancement persistence", () => {
       enrollment,
       from,
       countQueries,
+      runUpdates,
     };
   }
 
@@ -516,6 +523,45 @@ describe("processEnrollmentTick — advancement persistence", () => {
     expect(outcome).toMatchObject({ status: "paused", reason: "consent_unavailable" });
     expect(enrollment).toMatchObject({ status: "paused", pause_reason: "consent_unavailable" });
     expect(reportError).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["established", { senderSource: "established" as const }, "established_sender_unavailable"],
+    ["default", {}, "no approved sender for first-touch sequence send"],
+  ])("a blocked %s sender skips the run and pauses with its own reason", async (_label, extra, reason) => {
+    vi.mocked(sendSmsToContact).mockResolvedValue({ status: "blocked_no_approved_sender", reason: "blocked", ...extra });
+    const { client, enrollment, runUpdates } = fixture({ nextStep: true });
+
+    expect(await processEnrollmentTick(client, BASE_ENROLLMENT)).toEqual({
+      status: "paused", enrollmentId: "enrollment-1", reason,
+    });
+    expect(enrollment).toMatchObject({ status: "paused", pause_reason: reason, current_step_index: 0 });
+    expect(runUpdates).toEqual([
+      expect.objectContaining({ skipped_reason: "provider_failed", attempt_outcome: "not_attempted" }),
+    ]);
+  });
+
+  it("leaves the sender to the transport, so a seller with local history is texted from that number", async () => {
+    // Which number wins is proven in send.test.ts (U2, U8, U10); the drip must keep asking for that resolution.
+    const { client } = fixture({ nextStep: true });
+    expect(await processEnrollmentTick(client, BASE_ENROLLMENT)).toMatchObject({ status: "sent" });
+    const input = vi.mocked(sendSmsToContact).mock.calls[0]![1];
+    expect(input).toMatchObject({ requireStickyFrom: true, allowDefaultFromWhenNoSticky: true });
+    expect(input).not.toHaveProperty("from");
+    expect(input).not.toHaveProperty("campaignId");
+  });
+
+  it("an established-sender lookup failure keeps its prefix on the run and pauses provider_failed", async () => {
+    const error = "established sender lookup failed: read timeout";
+    vi.mocked(sendSmsToContact).mockResolvedValue({ status: "db_error", error });
+    const { client, enrollment, runUpdates } = fixture({ nextStep: true });
+
+    await processEnrollmentTick(client, BASE_ENROLLMENT);
+
+    expect(runUpdates).toEqual([
+      expect.objectContaining({ skipped_reason: "provider_failed", failure_reason: error, attempt_outcome: "not_attempted" }),
+    ]);
+    expect(enrollment).toMatchObject({ status: "paused", pause_reason: "provider_failed" });
   });
 
   it("completes after the final successful step", async () => {

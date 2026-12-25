@@ -402,7 +402,7 @@ const PAUSED_PHRASE: Record<string, string> = {
 /** Pause reasons that mean the drip hit a problem. */
 const PROBLEM_PAUSES = new Set([
   "provider_failed", "reconciliation_required", "template_missing", "step_misconfigured",
-  "no_phone", "consent_unavailable", "no_approved_sender",
+  "no_phone", "consent_unavailable", "no_approved_sender", "established_sender_unavailable",
 ]);
 
 /** DRIP line: "none", "starts Thu 10:00 AM · Warm check-in", "running · text 2 of 4 · next Fri 10:00 AM", paused / stopped / finished. */

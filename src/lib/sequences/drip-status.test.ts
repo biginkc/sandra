@@ -26,6 +26,12 @@ it.each([
   if (status === "paused" && reason) expect(pauseReasonText(reason)).toBeTruthy();
 });
 
+// Not in the SQL parity table above: the SQL stats functions do not list this reason.
+it("an unavailable established sender buckets as couldnt_send with the generic pause sentence", () => {
+  expect(dripBucket({ status: "paused", pause_reason: "established_sender_unavailable" })).toBe("couldnt_send");
+  expect(pauseReasonText("established_sender_unavailable")).toBe(pauseReasonText("some_unlisted_reason"));
+});
+
 it("buckets only the latest enrollment after a completed drip is restarted", () => {
   const completed = { id: "a", enrolled_at: "2026-09-01", status: "completed" };
   const current = { id: "b", enrolled_at: "2026-09-02", status: "active" };

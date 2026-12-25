@@ -339,6 +339,40 @@ export type SenderInventoryState =
   /** No synced inventory rows exist for this org+provider at all. */
   | { state: "empty" };
 
+export type SenderCatalogRow = { phone_e164: string; status: string };
+
+/** Every synced sender number for this org + provider, whatever its status. */
+export async function loadSenderCatalog(
+  client: Supabase,
+  orgId: string,
+  providerId: string,
+): Promise<SenderCatalogRow[]> {
+  assertSendilloOrganizationScope(orgId, providerId);
+  const { data, error } = await client
+    .from("provider_sender_numbers")
+    .select("phone_e164, status")
+    .eq("org_id", orgId)
+    .eq("provider", providerId);
+  if (error) {
+    throw new Error(`sender inventory read failed: ${error.message}`);
+  }
+  return data ?? [];
+}
+
+/** Pure half of `getSenderInventoryState`, for callers that already hold the catalog. */
+export function senderInventoryStateFromCatalog(
+  rows: readonly SenderCatalogRow[],
+  fromAddress: string,
+): SenderInventoryState {
+  if (rows.length === 0) return { state: "empty" };
+  const phone = normalizeSenderNumber(fromAddress);
+  const match = rows.find((row) => row.phone_e164 === phone);
+  if (!match) return { state: "unknown" };
+  return match.status === "active"
+    ? { state: "approved" }
+    : { state: "inactive" };
+}
+
 /**
  * Release-guard lookup: is `fromAddress` in the approved (synced, active)
  * sender inventory for this org + provider?
@@ -349,23 +383,10 @@ export async function getSenderInventoryState(
   providerId: string,
   fromAddress: string,
 ): Promise<SenderInventoryState> {
-  assertSendilloOrganizationScope(orgId, providerId);
-  const phone = normalizeSenderNumber(fromAddress);
-  const { data, error } = await client
-    .from("provider_sender_numbers")
-    .select("phone_e164, status")
-    .eq("org_id", orgId)
-    .eq("provider", providerId);
-  if (error) {
-    throw new Error(`sender inventory read failed: ${error.message}`);
-  }
-  const rows = data ?? [];
-  if (rows.length === 0) return { state: "empty" };
-  const match = rows.find((row) => row.phone_e164 === phone);
-  if (!match) return { state: "unknown" };
-  return match.status === "active"
-    ? { state: "approved" }
-    : { state: "inactive" };
+  return senderInventoryStateFromCatalog(
+    await loadSenderCatalog(client, orgId, providerId),
+    fromAddress,
+  );
 }
 
 export type ResolvedDeliverySelection = {

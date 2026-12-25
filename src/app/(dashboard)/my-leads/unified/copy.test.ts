@@ -246,6 +246,7 @@ describe("dripLine", () => {
   });
   it("stopped on a problem, finished and opted out", () => {
     expect(paused("provider_failed")).toBe("stopped on a problem");
+    expect(paused("established_sender_unavailable")).toBe("stopped on a problem");
     expect(paused("inbound_reply", { broken: [{ kind: "drip_paused", action: "fix_drip", at: null, refId: "e1" }] })).toBe("stopped on a problem");
     expect(f(drip({ status: "completed", completedAt: "2026-10-01T15:00:00Z" }))).toBe("finished Oct 1, no reply");
     expect(f(drip({ status: "opted_out" }))).toBe("stopped, seller opted out");

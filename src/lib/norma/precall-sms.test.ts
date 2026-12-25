@@ -89,6 +89,11 @@ describe("sendNormaPrecallSms", () => {
     expect(await sendNormaPrecallSms(clientFor(), row, { enabled: true, send })).toEqual({ status: "refused", detail: "blocked_landline" });
   });
 
+  it("an unavailable established sender is refused (no text, call still placed)", async () => {
+    const send = vi.fn(async (): Promise<SendSmsOutcome> => ({ status: "blocked_no_approved_sender", senderSource: "established", reason: "x" }));
+    expect(await sendNormaPrecallSms(clientFor(), row, { enabled: true, send })).toEqual({ status: "refused", detail: "blocked_no_approved_sender" });
+  });
+
   it("a consent-read failure is refused as consent_unavailable (no text, call still placed)", async () => {
     const send = vi.fn(async () => ({ status: "blocked_fresh_state_unavailable", error: "read failed" }) as SendSmsOutcome);
     expect(await sendNormaPrecallSms(clientFor(), row, { enabled: true, send })).toEqual({ status: "refused", detail: "consent_unavailable" });

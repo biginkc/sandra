@@ -347,3 +347,55 @@ describe("<InlineReply /> disabled explanations", () => {
     });
   });
 });
+
+describe("<InlineReply /> automatic sender", () => {
+  const props = {
+    propertyId: "property-1", homeownerContactId: "contact-1", homeownerPhone: "+18165550123",
+    preferredFromNumber: "+18165550145",
+  };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(sendSmsFromLead).mockResolvedValue({
+      ok: true,
+      data: { outcome: { status: "blocked_no_approved_sender", reason: "Cannot send." } },
+    } as Awaited<ReturnType<typeof sendSmsFromLead>>);
+  });
+  async function send() {
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Reply to this lead"), "Mel with BMH");
+    await user.click(screen.getByRole("button", { name: "Send reply" }));
+  }
+
+  it("flag off: submits the page's number exactly as today", async () => {
+    render(<InlineReply {...props} />);
+    await send();
+    expect(vi.mocked(sendSmsFromLead).mock.calls).toEqual([
+      ["property-1", "Mel with BMH", "+18165550145", false, "+18165550123", null],
+    ]);
+  });
+
+  it("flag on: shows the automatic number and submits auto with no number", async () => {
+    render(<InlineReply {...props} automaticSender={{ state: "auto", number: "+13175550101" }} inboundMessageId="inbound-X" />);
+    expect(screen.getByText("(317) 555-0101")).toBeVisible();
+    await send();
+    expect(vi.mocked(sendSmsFromLead).mock.calls).toEqual([
+      ["property-1", "Mel with BMH", null, false, "+18165550123", "inbound-X", "auto"],
+    ]);
+  });
+
+  it.each(["unavailable", "error"] as const)("%s: shows no number and reports the block", async (state) => {
+    render(<InlineReply {...props} automaticSender={{ state }} />);
+    expect(screen.queryByText("(816) 555-0145")).toBeNull();
+    await send();
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("No approved sender", { description: "Cannot send." }));
+    expect(vi.mocked(sendSmsFromLead).mock.calls[0]).toContain("auto");
+  });
+
+  it("a caller's own sendAction is untouched", async () => {
+    const sendAction = vi.fn().mockResolvedValue({ ok: true, data: { outcome: { status: "sent", messageId: "m1", externalId: "e1" } } });
+    render(<InlineReply {...props} automaticSender={{ state: "error" }} sendAction={sendAction} />);
+    await send();
+    expect(sendAction.mock.calls).toEqual([["Mel with BMH", "+18165550123", null]]);
+    expect(sendSmsFromLead).not.toHaveBeenCalled();
+  });
+});

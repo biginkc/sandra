@@ -118,3 +118,74 @@ describe("SmsComposer provider outcomes", () => {
     expect(mocks.refresh).not.toHaveBeenCalled();
   });
 });
+
+describe("SmsComposer automatic sender", () => {
+  const KC = "+18165550145";
+  const LOCAL = "+13175550101";
+  const base = {
+    propertyId: "property-1", homeownerContactId: "contact-1", homeownerPhone: "+18165550123",
+    homeownerName: "Homeowner", preferredFromNumber: KC,
+  };
+  beforeEach(() => {
+    mocks.listFromNumbers.mockResolvedValue({
+      ok: true,
+      data: [KC, LOCAL].map((number) => ({ number, ownerName: "BMH", ownerType: "user", status: "user" })),
+    });
+    mocks.sendSmsFromLead.mockResolvedValue({
+      ok: true,
+      data: { outcome: { status: "blocked_no_approved_sender", reason: "Cannot send." } },
+    });
+  });
+  async function openAndType(ui: React.ReactElement) {
+    const user = userEvent.setup();
+    const view = render(ui);
+    await user.click(screen.getByRole("button", { name: "Send SMS" }));
+    await screen.findByRole("option", { name: /317/ });
+    await user.type(screen.getByLabelText("Message"), "Mel with BMH");
+    return { user, view };
+  }
+
+  it("flag off: submits the prefilled number exactly as today", async () => {
+    const { user } = await openAndType(<SmsComposer {...base} />);
+    expect(screen.getByLabelText("Send from")).toHaveValue(KC);
+    await user.click(screen.getByRole("button", { name: "Send now" }));
+    expect(mocks.sendSmsFromLead.mock.calls).toEqual([["property-1", "Mel with BMH", KC, false, "+18165550123"]]);
+  });
+
+  it("flag off: an empty picker is still filled with the first number", async () => {
+    await openAndType(<SmsComposer {...base} preferredFromNumber={null} />);
+    expect(screen.getByLabelText("Send from")).toHaveValue(KC);
+  });
+
+  it("untouched picker shows the automatic number and submits auto with no number", async () => {
+    const { user, view } = await openAndType(<SmsComposer {...base} automaticSender={{ state: "auto", number: KC }} />);
+    expect(screen.getByLabelText("Send from")).toHaveValue(KC);
+    view.rerender(<SmsComposer {...base} automaticSender={{ state: "auto", number: LOCAL }} />);
+    expect(screen.getByLabelText("Send from")).toHaveValue(LOCAL);
+    await user.click(screen.getByRole("button", { name: "Queue" }));
+    expect(mocks.sendSmsFromLead.mock.calls).toEqual([
+      ["property-1", "Mel with BMH", null, true, "+18165550123", null, "auto"],
+    ]);
+  });
+
+  it("a number the rep picks is submitted as explicit", async () => {
+    const { user } = await openAndType(<SmsComposer {...base} automaticSender={{ state: "auto", number: LOCAL }} />);
+    await user.selectOptions(screen.getByLabelText("Send from"), KC);
+    await user.click(screen.getByRole("button", { name: "Send now" }));
+    expect(mocks.sendSmsFromLead.mock.calls).toEqual([
+      ["property-1", "Mel with BMH", KC, false, "+18165550123", null, "explicit"],
+    ]);
+  });
+
+  it.each(["unavailable", "error"] as const)("%s: no number is preselected, an untouched submit shows the block, a pick works", async (state) => {
+    const { user } = await openAndType(<SmsComposer {...base} automaticSender={{ state }} />);
+    expect(screen.getByLabelText("Send from")).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Send now" }));
+    expect(mocks.sendSmsFromLead).toHaveBeenLastCalledWith("property-1", "Mel with BMH", null, false, "+18165550123", null, "auto");
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("No approved sender", { description: "Cannot send." }));
+    expect(screen.getByLabelText("Message")).toHaveValue("Mel with BMH");
+    await user.selectOptions(screen.getByLabelText("Send from"), KC);
+    await user.click(screen.getByRole("button", { name: "Send now" }));
+    expect(mocks.sendSmsFromLead).toHaveBeenLastCalledWith("property-1", "Mel with BMH", KC, false, "+18165550123", null, "explicit");
+  });
+});
