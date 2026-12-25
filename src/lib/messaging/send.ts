@@ -915,6 +915,11 @@ async function sendSmsToContactInner(
     input.metadata && typeof input.metadata === "object" && !Array.isArray(input.metadata)
       ? input.metadata
       : null;
+  // Every write to this row starts from this, so a later status update keeps the sender stamp.
+  const rowMetadata = {
+    ...(inputMetadata ?? {}),
+    ...senderStampFor(input, fromResolution.senderStamp),
+  } as Record<string, Json>;
   const pendingAt = new Date().toISOString();
   const { data: pending, error: insertError } = await supabase
     .from("messages")
@@ -932,8 +937,7 @@ async function sendSmsToContactInner(
       to_address: normalizedToPhone,
       body: input.body,
       metadata: {
-        ...(inputMetadata ?? {}),
-        ...senderStampFor(input, fromResolution.senderStamp),
+        ...rowMetadata,
         providerAttempt: {
           pendingAt,
           maxPendingMs: PROVIDER_PENDING_STALE_MS,
@@ -1146,7 +1150,7 @@ async function sendSmsToContactInner(
       messageId: pending.id,
     });
     if (!allow.allowed) {
-      const retired = await retireRefusedRow(supabase, pending.id, inputMetadata);
+      const retired = await retireRefusedRow(supabase, pending.id, rowMetadata);
       if (input.repSmsReceipt) {
         await recordRepSmsDeliveryLedgerResult(input.repSmsReceipt, "failed_not_dispatched", {
           providerError: allow.why,
@@ -1171,7 +1175,7 @@ async function sendSmsToContactInner(
         // (idx_messages_ai_responder_inbound_unique) and read as "already
         // replied". `generated_by` stays (every reader of the AI stamp keeps
         // working); only the inbound key moves to `aborted_inbound_message_id`.
-        const retired = await retireRefusedRow(supabase, pending.id, inputMetadata);
+        const retired = await retireRefusedRow(supabase, pending.id, rowMetadata);
         if (input.repSmsReceipt) {
           await recordRepSmsDeliveryLedgerResult(input.repSmsReceipt, "failed_not_dispatched", {
             providerError: "aborted_before_provider",
@@ -1254,7 +1258,7 @@ async function sendSmsToContactInner(
       // inbound's created_at (DB clock), so an app clock running ahead/behind cannot misorder them.
       sent_at: "now",
       metadata: {
-        ...(inputMetadata ?? {}),
+        ...rowMetadata,
         providerStatus: result.providerStatus,
         raw: result.raw,
       } as Json,
@@ -1331,7 +1335,7 @@ async function sendSmsToContactInner(
           failed_at: new Date().toISOString(),
           error_message: message,
           metadata: {
-            ...(inputMetadata ?? {}),
+            ...rowMetadata,
             providerOutcome: "provider_unknown",
             providerAttempt: {
               pendingAt,
@@ -1360,8 +1364,8 @@ async function sendSmsToContactInner(
           // provider, so it must not keep the uniqueness-bearing AI stamp
           // either (same rule as a refused submission).
           ...(providerCallStarted
-            ? (inputMetadata ?? {})
-            : (metadataForRefusedRow(inputMetadata) as Record<string, Json>)),
+            ? rowMetadata
+            : (metadataForRefusedRow(rowMetadata) as Record<string, Json>)),
             providerAttempt: {
               pendingAt,
               maxPendingMs: PROVIDER_PENDING_STALE_MS,

@@ -22,6 +22,8 @@ import {
   buildPreflipReport,
   classifyAutomaticSend,
   isAutomaticSend,
+  isUnsentPrecall,
+  splitSkippedRuns,
   type AuditedRow,
   type AuditInboundRow,
   type AuditOutboundRow,
@@ -52,7 +54,9 @@ type StepRun = {
   failure_reason: string | null;
   attempt_outcome: string;
   message_id: string | null;
+  sequence_enrollments: { pause_reason: string | null };
 };
+type PrecallAuditRow = { id: string; precall_sms_status: string | null; created_at: string; updated_at: string };
 type Enrollment = { id: string; contact_id: string | null; next_run_at: string | null };
 type ReminderRow = Record<string, unknown> & { id: string; contact_id: string | null };
 
@@ -144,15 +148,15 @@ async function loadOutbound(
 }
 
 /**
- * `seller_appointment_reminders` grants no direct access to the service role (migration
- * 20261005170000), so this read is expected to be refused. The refusal is printed with the SQL to
- * run by hand, and the script exits 2: an unread list must not look like a clean one.
+ * For tables the service role may be refused. `seller_appointment_reminders` grants it no direct
+ * access (migration 20261005170000), so that read is expected to fail. A refusal is printed with
+ * the SQL to run by hand, and the script exits 2: an unread list must not look like a clean one.
  */
-async function loadReminders(
-  title: string, sql: string, page: (afterId: string | null) => PageResult,
-): Promise<ReminderRow[] | null> {
+async function readOrPrintSql<T extends { id: string }>(
+  label: string, title: string, sql: string, page: (afterId: string | null) => PageResult,
+): Promise<T[] | null> {
   try {
-    return await readAll<ReminderRow>("seller reminders", page);
+    return await readAll<T>(label, page);
   } catch (error) {
     console.log(`\n${title}: NOT CHECKED (${error instanceof Error ? error.message : String(error)})`);
     console.log(`  Run this read-only SQL as the database owner:\n  ${sql}`);
@@ -217,20 +221,44 @@ async function audit(db: SupabaseClient, opts: Options): Promise<void> {
 
   const skipped = await readAll<StepRun>("skipped drip steps", (after) => {
     let q = db.from("sequence_step_runs")
-      .select("id, enrollment_id, run_at, skipped_reason, failure_reason, attempt_outcome, message_id, sequence_enrollments!inner(org_id)")
+      .select("id, enrollment_id, run_at, skipped_reason, failure_reason, attempt_outcome, message_id, sequence_enrollments!inner(org_id, pause_reason)")
       .eq("sequence_enrollments.org_id", opts.orgId)
       .not("skipped_reason", "is", null).gte("run_at", opts.since).order("id").limit(PAGE);
     if (after) q = q.gt("id", after);
     return q;
   });
-  const explained = skipped.filter((r) => r.failure_reason !== null);
-  printList("Skipped drip steps with a failure reason", explained.map((r) =>
-    `${r.id}  enrollment=${r.enrollment_id}  ${r.run_at}  ${r.skipped_reason}/${r.attempt_outcome}  message=${r.message_id ?? "none"}  ${r.failure_reason}`));
-  console.log(`  (skipped without a failure reason, not listed: ${skipped.length - explained.length})`);
+  const runs = splitSkippedRuns(skipped.map((r) => ({ ...r, pause_reason: r.sequence_enrollments.pause_reason })));
+  const runLine = (r: StepRun) =>
+    `${r.id}  enrollment=${r.enrollment_id}  ${r.run_at}  ${r.skipped_reason}/${r.attempt_outcome}  message=${r.message_id ?? "none"}`;
+  printList("Skipped drip steps whose drip is paused for an unavailable established number",
+    runs.senderUnavailable.map((r) => `${runLine(r)}  pause=${r.pause_reason}  ${r.failure_reason ?? ""}`.trimEnd()));
+  printList("Other skipped drip steps with a failure reason", runs.withFailureReason.map((r) => `${runLine(r)}  ${r.failure_reason}`));
+  // The pause reason is the drip's current one: a drip resumed since then is only in this count.
+  console.log(`  (skipped for neither reason, not listed: ${runs.rest.length})`);
+
+  // updated_at moves on every later change, so this can list a text attempted before the time, never miss one after it.
+  const precallTitle = "Norma pre-call texts refused or failed";
+  const precalls = await readOrPrintSql<PrecallAuditRow>(
+    "Norma pre-call",
+    precallTitle,
+    `select id, precall_sms_status, created_at, updated_at from public.norma_call_requests where org_id = '${opts.orgId}' and updated_at >= '${opts.since}' and precall_sms_status ~ '^(refused|failed)(:|$)' order by updated_at;`,
+    (after) => {
+      let q = db.from("norma_call_requests").select("id, precall_sms_status, created_at, updated_at")
+        .eq("org_id", opts.orgId).gte("updated_at", opts.since)
+        .not("precall_sms_status", "is", null).order("id").limit(PAGE);
+      if (after) q = q.gt("id", after);
+      return q;
+    },
+  );
+  if (precalls) {
+    printList(precallTitle, precalls.filter((r) => isUnsentPrecall(r.precall_sms_status)).map((r) =>
+      `${r.id}  ${r.precall_sms_status}  created=${r.created_at}  updated=${r.updated_at}`));
+  }
 
   const title = "Seller reminders skipped, failed, uncertain or waiting to retry";
   const columns = "id, status, skip_reason, attempts, send_at, due_at, updated_at, contact_id";
-  const reminders = await loadReminders(
+  const reminders = await readOrPrintSql<ReminderRow>(
+    "seller reminders",
     title,
     `select ${columns} from public.seller_appointment_reminders where org_id = '${opts.orgId}' and updated_at >= '${opts.since}' and (status in ('skipped','failed','uncertain') or (status in ('pending','claimed') and attempts > 0)) order by updated_at;`,
     (after) => {
@@ -282,7 +310,8 @@ async function preflip(db: SupabaseClient, opts: Options): Promise<void> {
   });
   const columns = "id, status, send_at, due_at, contact_id";
   const title = "d. Pending reminders due in 24h";
-  const reminders = await loadReminders(
+  const reminders = await readOrPrintSql<ReminderRow>(
+    "seller reminders",
     `${title} for the phones in a`,
     `select ${columns} from public.seller_appointment_reminders where org_id = '${opts.orgId}' and status in ('pending','claimed') and send_at <= '${horizon}' order by send_at; -- then keep the contacts holding a phone in list a`,
     (after) => {

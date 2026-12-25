@@ -1879,6 +1879,73 @@ describe("sendSmsToContact — established sender (SMS_ESTABLISHED_SENDER_ENABLE
     expect(Object.keys(r.metadata!).sort()).toEqual(["providerAttempt", "repSms"]);
   });
 
+  describe("the stamp survives every later write to the row (final stored metadata)", () => {
+    const STAMP = { senderSource: "established", senderEvidenceId: "e1", senderEvidenceTier: "E1" };
+    // What the lead page passes in auto mode.
+    const input = { metadata: { note: "keep", senderMode: "auto" } };
+    const ambiguous = () => new ProviderError("timed out", "sendillo", { ambiguousDelivery: true });
+    /** Sends once (or throws `error`) and returns the row as it is finally stored. */
+    async function finalRow(flag: string, over: Partial<Parameters<typeof sendSmsToContact>[1]> = {}, error?: Error) {
+      const r = await run([out({ id: "e1" })], {
+        flag,
+        send: async (client) => {
+          const provider = vi.mocked(getMessagingProvider)() as unknown as ReturnType<typeof fakeProvider>;
+          if (error) provider.sendSms.mockRejectedValue(error);
+          return sendSmsToContact(client, {
+            origin: "manual", contactId: CONTACT_ID, propertyId: PROPERTY_ID, body: BODY,
+            requireStickyFrom: true, allowDefaultFromWhenNoSticky: true, ...input, ...over,
+          });
+        },
+      });
+      return { ...r, row: r.db.tables.messages!.find((m) => m.id === "new-1")! };
+    }
+    const attempt = { pendingAt: expect.any(String), maxPendingMs: expect.any(Number), terminal: true };
+    const cases: Array<[string, string, Parameters<typeof finalRow>[1], Error | undefined, Row]> = [
+      ["sent", "sent", {}, undefined, { ...input.metadata, providerStatus: "queued", raw: {} }],
+      ["provider failure", "failed", {}, new Error("boom"), {
+        ...input.metadata, providerAttempt: { ...attempt, outcome: expect.any(String) },
+      }],
+      ["ambiguous provider result", "failed", {}, ambiguous(), {
+        ...input.metadata, providerOutcome: "provider_unknown", providerAttempt: { ...attempt, retryable: false },
+      }],
+      ["refused before the provider", "failed", { beforeProviderSubmit: async () => false }, undefined, {
+        ...input.metadata, abortedBeforeProvider: true,
+      }],
+    ];
+
+    it.each(cases)("immediate send, %s: stamped with the flag on, unchanged with it off", async (_label, status, over, error, base) => {
+      const on = await finalRow("true", over, error);
+      expect(on.row).toMatchObject({ status, from_address: LOCAL });
+      expect(on.row.metadata).toEqual({ ...base, ...STAMP });
+      const off = await finalRow("", over, error);
+      expect(off.row).toMatchObject({ status, from_address: KC });
+      expect(off.row.metadata).toEqual(base);
+      expect(Object.keys(off.row.metadata as Row)).toEqual(Object.keys(base));
+    });
+
+    it.each([
+      ["sent", undefined, "sent"],
+      ["failed", new Error("boom"), "failed"],
+      ["ambiguous", ambiguous(), "failed"],
+      ["deferred for a provider retry", new ProviderError("slow down", "sendillo", { status: 429 }), "queued"],
+    ] as const)("queued, then released: %s", async (_label, error, status) => {
+      for (const flag of ["true", ""]) {
+        const r = await finalRow(flag, { queueOnly: true });
+        expect(r.outcome.status).toBe("queued");
+        if (error) r.provider.sendSms.mockRejectedValue(error);
+        r.row.org_id = ORG; // the database fills this in
+        const enqueued = { ...(r.row.metadata as Row) };
+        await releaseQueuedMessage(r.db.client, "new-1");
+        expect(r.provider.sendSms).toHaveBeenCalledTimes(1);
+        expect(r.row.status).toBe(status);
+        // Release only adds its own keys to what was stored at enqueue.
+        expect(r.row.metadata).toMatchObject(enqueued);
+        if (flag) expect(r.row.metadata).toMatchObject({ ...STAMP, senderMode: "auto" });
+        else expect(r.row.metadata).not.toHaveProperty("senderSource");
+      }
+    });
+  });
+
   it("the opening-identity rule still applies to the selected pair", async () => {
     const plain = { input: { body: "Checking back on the house." } };
     expect((await run([out()], plain)).sentFrom).toBe(LOCAL);

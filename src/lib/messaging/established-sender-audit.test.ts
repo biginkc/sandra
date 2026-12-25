@@ -4,7 +4,9 @@ import {
   buildPreflipReport,
   classifyAutomaticSend,
   isAutomaticSend,
+  isUnsentPrecall,
   rankEstablishedSender,
+  splitSkippedRuns,
   type AuditContext,
   type AuditedRow,
   type AuditInboundRow,
@@ -35,6 +37,30 @@ const ctx = (outbound: AuditOutboundRow[] = [], inbound: AuditInboundRow[] = [])
 const established = (evidence: string, tier = "E1") =>
   ({ senderSource: "established", senderEvidenceId: evidence, senderEvidenceTier: tier });
 const verdict = (r: AuditedRow, c: AuditContext) => classifyAutomaticSend(r, c).verdict;
+
+describe("splitSkippedRuns", () => {
+  it("lists a sender-unavailable run although it has no failure reason, and each run once", () => {
+    const unavailable = { id: "a", failure_reason: null, pause_reason: "established_sender_unavailable" };
+    const both = { id: "b", failure_reason: "boom", pause_reason: "established_sender_unavailable" };
+    const failed = { id: "c", failure_reason: "boom", pause_reason: null };
+    const other = { id: "d", failure_reason: null, pause_reason: "inbound_reply" };
+    expect(splitSkippedRuns([unavailable, both, failed, other])).toEqual({
+      senderUnavailable: [unavailable, both], withFailureReason: [failed], rest: [other],
+    });
+  });
+});
+
+describe("isUnsentPrecall", () => {
+  it.each([
+    ["refused:blocked_no_approved_sender", true],
+    ["failed:db_error", true],
+    ["failed", true],
+    ["sent:sent", false],
+    ["queued:queued", false],
+    ["skipped:no_contact", false],
+    [null, false],
+  ])("%s -> %s", (status, expected) => expect(isUnsentPrecall(status)).toBe(expected));
+});
 
 describe("isAutomaticSend", () => {
   it.each([

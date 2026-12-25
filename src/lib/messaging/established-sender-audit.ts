@@ -137,6 +137,32 @@ export function classifyAutomaticSend(row: AuditedRow, ctx: AuditContext): Audit
   return { verdict: "reconcile", reason: `unexpected senderSource "${source}" on an automatic send` };
 }
 
+export type SkippedRun = { failure_reason: string | null; pause_reason: string | null };
+
+/**
+ * Splits skipped drip steps into the ones to list and the rest. The tick skips a run whose
+ * established number is unavailable WITHOUT a failure reason and records why only on the
+ * enrollment, as its pause reason (`ESTABLISHED_SENDER_PAUSE_REASON` in sequences/tick.ts).
+ */
+export function splitSkippedRuns<T extends SkippedRun>(
+  runs: readonly T[],
+): { senderUnavailable: T[]; withFailureReason: T[]; rest: T[] } {
+  const senderUnavailable: T[] = [];
+  const withFailureReason: T[] = [];
+  const rest: T[] = [];
+  for (const run of runs) {
+    if (run.pause_reason === "established_sender_unavailable") senderUnavailable.push(run);
+    else if (run.failure_reason !== null) withFailureReason.push(run);
+    else rest.push(run);
+  }
+  return { senderUnavailable, withFailureReason, rest };
+}
+
+/** `norma_call_requests.precall_sms_status` is stored as `<status>:<detail>` (norma/dispatch.ts). */
+export function isUnsentPrecall(status: string | null): boolean {
+  return /^(refused|failed)(:|$)/.test(status ?? "");
+}
+
 export type PreflipRow = AuditOutboundRow & { to_address: string; campaign_id: string | null };
 
 export type PreflipReport = {
