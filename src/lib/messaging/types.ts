@@ -44,6 +44,15 @@ export type DialpadFromOption = {
   status: string;
 };
 
+/** Who chose the lead page's sending number: the operator, or the server at submit time. */
+export type SenderMode = "explicit" | "auto";
+
+/** What an `auto` lead-page send would use right now. Display only; the send resolves again. */
+export type AutomaticSender =
+  | { state: "auto"; number: string }
+  | { state: "unavailable" }
+  | { state: "error" };
+
 export type ProviderSenderNumber = {
   /** E.164 number the account owns and can send from. */
   phoneE164: string;

@@ -6,6 +6,7 @@ import { useEffect, useRef, useState, useTransition } from "react";
 import { toast } from "sonner";
 
 import { callAction } from "@/lib/errors/call-action";
+import type { AutomaticSender } from "@/lib/messaging/types";
 import { formatPhoneDisplay } from "@/lib/phone-format";
 import { renderTemplate } from "@/lib/templates/render";
 import { type TemplateRow } from "@/app/(dashboard)/templates/actions";
@@ -23,6 +24,8 @@ type Props = {
   /** Optional saved contact phone that matches the open Messages thread. */
   replyToPhone?: string | null;
   preferredFromNumber?: string | null;
+  /** When set, the server picks the number at submit time and this is only what to show. */
+  automaticSender?: AutomaticSender | null;
   phoneUnavailableMessage?: string;
   /** Prevents sending while Messages refreshes the authoritative SMS route. */
   routeRefreshPending?: boolean;
@@ -50,6 +53,7 @@ export function InlineReply({
   homeownerPhone,
   replyToPhone = null,
   preferredFromNumber = null,
+  automaticSender = null,
   phoneUnavailableMessage,
   routeRefreshPending = false,
   suspended = false,
@@ -79,7 +83,11 @@ export function InlineReply({
   useEffect(() => {
     if (body.length === 0 && !pending) stampedInbound.current = inboundMessageId;
   }, [body, pending, inboundMessageId]);
-  const fromNumber = preferredFromNumber;
+  const fromNumber = automaticSender
+    ? automaticSender.state === "auto"
+      ? automaticSender.number
+      : null
+    : preferredFromNumber;
 
   const disabled = !homeownerContactId || !homeownerPhone;
   const disabledReason = !homeownerContactId
@@ -112,10 +120,11 @@ export function InlineReply({
         sendAction ? sendAction(submittedBody, effectiveToPhone, submittedInbound) : sendSmsFromLeadStamped(
           propertyId,
           submittedBody,
-          fromNumber,
+          automaticSender ? null : fromNumber,
           false,
           effectiveToPhone,
           submittedInbound,
+          ...(automaticSender ? (["auto"] as const) : []),
         ),
         {
           fallbackMessage: "Send not confirmed",

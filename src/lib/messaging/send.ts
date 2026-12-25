@@ -31,7 +31,7 @@ import {
   type EstablishedSender,
 } from "./established-sender";
 import { isSmsPhoneSuppressed } from "./opt-out-phone";
-import type { MessagingProvider } from "./types";
+import type { AutomaticSender, MessagingProvider } from "./types";
 import { getMessagingProvider } from "./registry";
 import { ReplayStubConfigurationError } from "./replay-stub";
 import { selectBestSmsPhone, selectSmsPhoneByNumber } from "./sms-phone";
@@ -3073,6 +3073,34 @@ async function resolveOutboundFromAddress(
         }
       : null;
   return { ok: true, fromAddress, senderStamp };
+}
+
+/**
+ * The number an automatic lead-page send would use right now, from the same
+ * resolver the send runs. Read-only, for display. Never throws.
+ */
+export async function loadAutomaticSender(
+  supabase: SupabaseClient<Database>,
+  args: { orgId: string; contactId: string; propertyId: string; toAddress: string },
+): Promise<AutomaticSender> {
+  try {
+    const provider = getMessagingProvider();
+    if (!provider) return { state: "unavailable" };
+    const resolved = await resolveOutboundFromAddress(supabase, {
+      ...args,
+      provider,
+      requireStickyFrom: true,
+      allowDefaultFromWhenNoSticky: true,
+    });
+    if (resolved.ok) {
+      return resolved.fromAddress
+        ? { state: "auto", number: resolved.fromAddress }
+        : { state: "unavailable" };
+    }
+    return { state: resolved.outcome.status === "blocked_no_approved_sender" ? "unavailable" : "error" };
+  } catch {
+    return { state: "error" };
+  }
 }
 
 async function loadLatestInboundBusinessNumber(

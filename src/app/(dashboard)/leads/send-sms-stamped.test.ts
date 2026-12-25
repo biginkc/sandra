@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   createClient: vi.fn(),
@@ -111,5 +111,48 @@ describe("legacy sendSmsFromLead is unchanged", () => {
     mocks.createClient.mockResolvedValue(client({ direction: "inbound", org_id: "org-1", property_id: "prop-1", conversation_id: null }));
     await (sendSmsFromLead as unknown as (...a: unknown[]) => Promise<unknown>)("prop-1", "hi", null, false, "+18165550123", INBOUND);
     expect(mocks.sendSmsToContact.mock.calls[0][1]).not.toHaveProperty("metadata");
+  });
+});
+
+describe("sendSmsFromLeadStamped sender mode", () => {
+  const TODAY = {
+    origin: "manual", contactId: "contact-1", propertyId: "prop-1", body: "hi",
+    to: "+18165550123", queueOnly: false, requireStickyFrom: true,
+  };
+  beforeEach(() => {
+    mocks.memberships.mockResolvedValue([{ org_id: "org-1", role: "admin", acquisitions_enabled: false }]);
+    mocks.createClient.mockResolvedValue(client({ direction: "inbound", org_id: "org-1", property_id: "prop-1", conversation_id: null }));
+    vi.stubEnv("SMS_ESTABLISHED_SENDER_ENABLED", "true");
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("auto: ignores any from, lets the server resolve down to the default, and stamps the row", async () => {
+    await sendSmsFromLeadStamped("prop-1", "hi", "+18165550145", false, "+18165550123", INBOUND, "auto");
+    expect(mocks.sendSmsToContact.mock.calls[0][1]).toEqual({
+      ...TODAY, from: undefined, allowDefaultFromWhenNoSticky: true,
+      metadata: { inbound_message_id: INBOUND, senderMode: "auto" },
+    });
+  });
+
+  it("auto stamps a queued text too", async () => {
+    await sendSmsFromLeadStamped("prop-1", "hi", null, true, "+18165550123", null, "auto");
+    expect(mocks.sendSmsToContact.mock.calls[0][1]).toMatchObject({ queueOnly: true, metadata: { senderMode: "auto" } });
+  });
+
+  it.each(["explicit", undefined] as const)("mode %s keeps the chosen number and never opens the default step", async (mode) => {
+    await sendSmsFromLeadStamped("prop-1", "hi", "+18165550145", false, "+18165550123", null, mode);
+    expect(mocks.sendSmsToContact.mock.calls[0][1]).toEqual({ ...TODAY, from: "+18165550145" });
+  });
+
+  it("explicit without a number is rejected before any send", async () => {
+    const result = await sendSmsFromLeadStamped("prop-1", "hi", " ", false, "+18165550123", null, "explicit");
+    expect(result).toMatchObject({ ok: false, error: { code: "SENDER_REQUIRED" } });
+    expect(mocks.sendSmsToContact).not.toHaveBeenCalled();
+  });
+
+  it("auto with the flag off is today's call", async () => {
+    vi.stubEnv("SMS_ESTABLISHED_SENDER_ENABLED", "");
+    await sendSmsFromLeadStamped("prop-1", "hi", "+18165550145", false, "+18165550123", null, "auto");
+    expect(mocks.sendSmsToContact.mock.calls[0][1]).toEqual({ ...TODAY, from: "+18165550145" });
   });
 });

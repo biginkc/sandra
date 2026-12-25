@@ -41,7 +41,15 @@ vi.mock("@/lib/messages/threading", () => ({
   ensureConversationIdForThread: vi.fn(),
 }));
 
-import { releaseQueuedMessage, sendSmsToContact } from "./send";
+const leadPage = vi.hoisted(() => ({ createClient: vi.fn() }));
+vi.mock("@/lib/supabase/server", () => ({ createClient: leadPage.createClient }));
+vi.mock("@/lib/auth/memberships", () => ({
+  getCallerMembershipsOrThrow: vi.fn(async () => [{ org_id: "org", role: "admin", acquisitions_enabled: false }]),
+}));
+vi.mock("@/lib/dnc/property-lock", () => ({ assertPropertyDncUnlocked: vi.fn(async () => ({ ok: true, data: null })) }));
+
+import { sendSmsFromLeadStamped } from "@/app/(dashboard)/leads/send-sms-stamped";
+import { loadAutomaticSender, releaseQueuedMessage, sendSmsToContact } from "./send";
 import { HOSTILE_NEEDS_CONFIRM_REASON, OPTOUT_PHRASE_NEEDS_CONFIRM_REASON } from "@/lib/ai-responder/hostile";
 import { getMessagingProvider } from "./registry";
 import { getConsentState, getConsentStateStrict } from "./consent";
@@ -1642,6 +1650,7 @@ describe("sendSmsToContact — established sender (SMS_ESTABLISHED_SENDER_ENABLE
     o: {
       input?: Partial<Parameters<typeof sendSmsToContact>[1]>;
       flag?: string;
+      send?: (client: never) => Promise<unknown>;
       inactive?: string[];
       tables?: Record<string, Row[]>;
       db?: Parameters<typeof memoryDb>[1];
@@ -1665,7 +1674,7 @@ describe("sendSmsToContact — established sender (SMS_ESTABLISHED_SENDER_ENABLE
       })),
       ...o.tables,
     }, o.db);
-    const outcome = await sendSmsToContact(db.client, {
+    const outcome = o.send ? (await o.send(db.client)) as Awaited<ReturnType<typeof sendSmsToContact>> : await sendSmsToContact(db.client, {
       origin: "manual", contactId: CONTACT_ID, propertyId: PROPERTY_ID, body: BODY,
       requireStickyFrom: true, allowDefaultFromWhenNoSticky: true, ...o.input,
     });
@@ -1876,5 +1885,67 @@ describe("sendSmsToContact — established sender (SMS_ESTABLISHED_SENDER_ENABLE
     const refused = await run([out({ status: "failed", sent_at: null })], plain);
     expect(refused.outcome).toMatchObject({ status: "db_error", error: expect.stringContaining("Mel with BMH") });
     expect(refused.provider.sendSms).not.toHaveBeenCalled();
+  });
+
+  describe("lead page: composer and inline reply in auto mode", () => {
+    /** The real server action over the in-memory tables; `shown` is the number a stale page still displays. */
+    const submit = (shown: string | null, mode: "auto" | "explicit" = "auto", body = BODY) => async (client: never) => {
+      leadPage.createClient.mockResolvedValue(client);
+      const result = await sendSmsFromLeadStamped(PROPERTY_ID, body, shown, false, SELLER, null, mode);
+      if (!result.ok) throw new Error(result.error.message);
+      return result.data.outcome;
+    };
+    const tables = { properties: [{ ...PROPERTY_ROW, homeowner_contact_id: CONTACT_ID }] };
+    const preview = (client: never) =>
+      loadAutomaticSender(client, { orgId: ORG, contactId: CONTACT_ID, propertyId: PROPERTY_ID, toAddress: SELLER });
+
+    it("a local-history seller is answered from the local number even when the page shows the default", async () => {
+      // The history sits on another property of the same phone.
+      const r = await run([out({ property_id: "another-property" })], { tables, send: submit(KC) });
+      expect(r.sentFrom).toBe(LOCAL);
+      expect(r.metadata).toMatchObject({ senderMode: "auto", senderSource: "established" });
+    });
+
+    it("a genuine reply is answered from the number the seller texted", async () => {
+      const r = await run([out(), inbound(SAVANNAH)], { tables, send: submit(null) });
+      expect(r.sentFrom).toBe(SAVANNAH);
+      expect(r.metadata).toMatchObject({ senderMode: "auto", senderSource: "sticky" });
+    });
+
+    it("no history falls to the default", async () => {
+      const r = await run([], { tables, send: submit(null) });
+      expect(r.sentFrom).toBe(KC);
+      expect(r.metadata).toMatchObject({ senderMode: "auto", senderSource: "default" });
+    });
+
+    it("a deliberate pick is honoured and not stamped auto", async () => {
+      const r = await run([out()], { tables, send: submit(SAVANNAH, "explicit") });
+      expect(r.sentFrom).toBe(SAVANNAH);
+      expect(r.metadata).not.toHaveProperty("senderMode");
+    });
+
+    it("an unavailable or unreadable established number blocks, identity-bearing body included", async () => {
+      const blocked = await run([out()], { tables, inactive: [LOCAL], send: submit(KC, "auto", "Hi, Mel with BMH here.") });
+      expect(blocked.outcome).toMatchObject({ status: "blocked_no_approved_sender", senderSource: "established" });
+      expect(blocked.provider.sendSms).not.toHaveBeenCalled();
+      const failed = await run([out()], { tables, db: { historyError: "boom" }, send: submit(KC) });
+      expect(failed.outcome).toMatchObject({ status: "db_error" });
+      expect(failed.provider.sendSms).not.toHaveBeenCalled();
+    });
+
+    it("the display preview follows the same resolution and writes nothing", async () => {
+      const shown = async (history: Row[], o: Parameters<typeof run>[1] = {}) => {
+        const r = await run(history, { ...o, send: preview });
+        expect(r.db.queries.every((q) => q.op === "select")).toBe(true);
+        return r.outcome;
+      };
+      expect(await shown([out()])).toEqual({ state: "auto", number: LOCAL });
+      expect(await shown([out(), inbound(SAVANNAH)])).toEqual({ state: "auto", number: SAVANNAH });
+      expect(await shown([])).toEqual({ state: "auto", number: KC });
+      expect(await shown([out()], { inactive: [LOCAL] })).toEqual({ state: "unavailable" });
+      expect(await shown([out()], { db: { historyError: "boom" } })).toEqual({ state: "error" });
+      vi.mocked(getMessagingProvider).mockImplementationOnce(() => { throw new Error("misconfigured"); });
+      expect(await preview({} as never)).toEqual({ state: "error" });
+    });
   });
 });
