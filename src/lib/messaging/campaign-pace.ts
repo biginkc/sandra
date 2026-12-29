@@ -16,7 +16,8 @@ export function campaignPaceMs(paceSeconds: number | null | undefined): number {
 /**
  * Release-time pace guard: a campaign text may go out only when the
  * campaign's previous one was handed off at least one pace interval ago and
- * none is in flight. Returns when to try again, or null when clear.
+ * none is in flight. An attempt that errored after the provider may have been
+ * contacted counts as handed off. Returns when to try again, or null when clear.
  *
  * `messageId` is excluded so the check can run again after the row is
  * claimed: two overlapping workers that claimed different rows of one
@@ -34,8 +35,8 @@ export async function campaignPaceRetryAt(
   if (campaignError) return { retryAt: null, error: campaignError.message };
   const paceMs = campaignPaceMs(campaign?.pace_seconds);
 
-  // In-flight first, then sent: a row moving pending → sent between the two
-  // reads is still seen by the second one.
+  // In-flight first: a row that leaves pending between the reads is still
+  // seen by one of the later ones.
   const { data: inFlight, error: inFlightError } = await supabase
     .from("messages")
     .select("id")
@@ -62,14 +63,27 @@ export async function campaignPaceRetryAt(
     .order("sent_at", { ascending: false })
     .limit(1);
   if (lastSentError) return { retryAt: null, error: lastSentError.message };
-  const lastSentMs = Date.parse(lastSent?.[0]?.sent_at ?? "");
+
   const now = Date.now();
-  if (!Number.isFinite(lastSentMs) || lastSentMs + paceMs <= now) {
-    return { retryAt: null, error: null };
-  }
+  // Errored attempts have no sent_at. This includes `messageId` itself: the
+  // stamp on a claimed row comes from an earlier attempt.
+  const { data: lastContact, error: lastContactError } = await supabase
+    .from("messages")
+    .select("contacted_at:metadata->>providerContactedAt")
+    .eq("campaign_id", args.campaignId)
+    .gte("metadata->>providerContactedAt", new Date(now - paceMs).toISOString())
+    .order("metadata->>providerContactedAt", { ascending: false })
+    .limit(1);
+  if (lastContactError) return { retryAt: null, error: lastContactError.message };
+
+  const lastMs = Math.max(
+    Date.parse(lastSent?.[0]?.sent_at ?? "") || 0,
+    Date.parse(lastContact?.[0]?.contacted_at ?? "") || 0,
+  );
+  if (lastMs + paceMs <= now) return { retryAt: null, error: null };
   // sent_at is the database clock; never wait longer than one interval.
   return {
-    retryAt: new Date(Math.min(lastSentMs, now) + paceMs).toISOString(),
+    retryAt: new Date(Math.min(lastMs, now) + paceMs).toISOString(),
     error: null,
   };
 }

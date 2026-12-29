@@ -2188,16 +2188,18 @@ async function releaseQueuedMessageInner(
 
   // Re-check pace now that this row is claimed: an overlapping worker may
   // have claimed another row of the same campaign. Put this one back as it was.
-  const claimedPaceBlock = await checkPace();
-  if (claimedPaceBlock) {
-    const { error: unclaimError } = await supabase
+  const unclaim = async <T extends SendSmsOutcome>(
+    outcome: T,
+  ): Promise<T | Extract<SendSmsOutcome, { status: "db_error" }>> => {
+    const { error } = await supabase
       .from("messages")
       .update({ status: "queued", metadata: msg.metadata })
       .eq("id", msg.id)
       .eq("status", "pending");
-    if (unclaimError) return { status: "db_error", messageId: msg.id, error: unclaimError.message };
-    return claimedPaceBlock;
-  }
+    return error ? { status: "db_error", messageId: msg.id, error: error.message } : outcome;
+  };
+  const claimedPaceBlock = await checkPace();
+  if (claimedPaceBlock) return unclaim(claimedPaceBlock);
 
   // Final automated-boundary re-check — immediately before the provider
   // call, on FRESH state. Provenance is read off the row itself (stamped
@@ -2258,6 +2260,7 @@ async function releaseQueuedMessageInner(
     }
   }
 
+  let providerCallStarted = false;
   let providerAccepted = false;
   let acceptedExternalId: string | undefined;
   try {
@@ -2333,6 +2336,19 @@ async function releaseQueuedMessageInner(
         };
       }
     }
+    // The checks above take time, so 19:00 may have passed since the first
+    // window check. Nothing may be awaited between here and the provider call.
+    if (msg.campaign_id) {
+      const windowNow = checkSendWindow(propertyResult.data?.state ?? null, msg.campaign_id);
+      if (!windowNow.ok) {
+        return unclaim({
+          status: "blocked_quiet_hours",
+          reason: quietMessage(windowNow, msg.campaign_id),
+          check: windowNow,
+        });
+      }
+    }
+    providerCallStarted = true;
     const result = await provider.sendSms({
       to: msg.to_address,
       body: claimed.body,
@@ -2390,9 +2406,16 @@ async function releaseQueuedMessageInner(
         error: message,
       };
     }
+    // Unless the adapter proved nothing went out, this attempt uses up the
+    // campaign's pace interval. Read by campaignPaceRetryAt.
+    const contactStamp =
+      providerCallStarted && !(e instanceof ProviderError && e.details?.notSent === true)
+        ? { providerContactedAt: new Date().toISOString() }
+        : {};
     if (isAmbiguousProviderError(e)) {
       const unknownMetadata = {
         ...(currentMetadata ?? {}),
+        ...contactStamp,
         providerOutcome: "provider_unknown",
         providerAttempt: {
           pendingAt,
@@ -2420,7 +2443,7 @@ async function releaseQueuedMessageInner(
         error: message,
       };
     }
-    const retry = buildProviderRetryUpdate(e, currentMetadata);
+    const retry = buildProviderRetryUpdate(e, { ...(currentMetadata ?? {}), ...contactStamp });
     if (retry.defer) {
       const pauseForRetry = await campaignIsPaused(supabase, msg.campaign_id);
       if (pauseForRetry.error) {

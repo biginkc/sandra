@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const telemetry = vi.hoisted(() => ({ reportError: vi.fn() }));
 vi.mock("@/lib/errors/report", () => ({ reportError: telemetry.reportError }));
 
+import { ProviderError } from "@/lib/errors/classes";
 import { createTestClient } from "@tests/integration/client";
 import { getCanonicalTestOrgId } from "@tests/integration/fixtures/multi-user";
 import { resetTenantTables } from "@tests/integration/reset";
@@ -810,6 +811,40 @@ describe("runSequenceTick — queue drain (integration)", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("an attempt with an unknown result uses up the pace interval across cron runs", async () => {
+    const start = Date.parse("2026-06-15T16:03:40Z");
+    vi.setSystemTime(start);
+    const { data: campaign } = await supabase
+      .from("campaigns")
+      .insert({ org_id: await getOrgId(), name: "Unknown result", channel: "sms", status: "completed", pace_seconds: 600 })
+      .select("id")
+      .single();
+    for (const [i, phone] of ["+18165550370", "+18165550371"].entries()) {
+      const lead = await seedLead({ phone });
+      const id = await seedQueuedMessage({ ...lead, toPhone: phone, scheduledFor: new Date(start - 3_600_000 + i), metadata: { sendOrigin: "automated" } });
+      await supabase.from("messages").update({ campaign_id: campaign!.id }).eq("id", id);
+    }
+    const calls: Array<[string, number]> = [];
+    vi.spyOn(MockMessagingProvider.prototype, "sendSms").mockImplementation(async function (
+      this: MockMessagingProvider,
+      input: SmsOutboundInput,
+    ): Promise<SmsSendResult> {
+      calls.push([input.to, Date.now() - start]);
+      if (calls.length === 1) throw new ProviderError("synthetic timeout", "sendillo", { transportFailure: true });
+      return originalMockSend.call(this, input);
+    });
+    const tickAt = async (seconds: number) => {
+      vi.setSystemTime(start + seconds * 1000);
+      return runSequenceTick(supabase, { sleep: async (ms) => { vi.setSystemTime(Date.now() + ms); } });
+    };
+
+    expect((await tickAt(0)).drainOutcomes.provider_unknown).toBe(1);
+    // 10:05:00 local minus 10:03:40 is 80 seconds: far too soon.
+    expect((await tickAt(80)).drainOutcomes).toEqual({ blocked_not_due: 1 });
+    await tickAt(380);
+    expect(calls).toEqual([["+18165550370", 0], ["+18165550371", 600_000]]);
   });
 
   it("defers transient provider failures without terminal-failing queued rows", async () => {

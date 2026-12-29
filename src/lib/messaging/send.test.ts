@@ -1538,7 +1538,7 @@ describe("releaseQueuedMessage — open stop-texting / hostile hold", () => {
   }
   function releaseSupabase(fresh: Record<string, unknown>, final: Record<string, unknown> = fresh) {
     return fakeSupabase({
-      messages: Array.from({ length: 8 }, (_, i) =>
+      messages: Array.from({ length: 12 }, (_, i) =>
         i === 0 ? { data: queuedRow("camp-1"), error: null } : { data: { id: "queued-h", body: queuedRow("camp-1").body }, error: null }),
       campaigns: Array.from({ length: 4 }, () => ({ data: { status: "active", paused_at: null }, error: null })),
       contacts: [{ data: CONTACT_ROW, error: null }, { data: { do_not_contact: false, sms_opted_out: false }, error: null }],
@@ -2059,7 +2059,7 @@ describe("campaign texts use the 10:00–19:00 recipient-local window", () => {
           },
           error: null,
         },
-        ...(campaignId ? [{ data: [], error: null }, { data: [], error: null }] : []), // pace: in flight, last sent
+        ...(campaignId ? [{ data: [], error: null }, { data: [], error: null }, { data: [], error: null }] : []), // pace: in flight, last sent, last contact
         { data: null, error: null }, // queued → pending claim
       ],
       campaigns: [
@@ -2143,15 +2143,19 @@ describe("releaseQueuedMessage — campaign pace", () => {
     vi.useRealTimers();
   });
 
-  type PaceReads = { inFlight?: unknown[]; lastSentAt?: string };
-  const paceRows = ({ inFlight = [], lastSentAt }: PaceReads) => [
+  type PaceReads = { inFlight?: unknown[]; lastSentAt?: string; contactedAt?: string };
+  const paceRows = ({ inFlight = [], lastSentAt, contactedAt }: PaceReads) => [
     { data: inFlight, error: null },
-    ...(inFlight.length ? [] : [{ data: lastSentAt ? [{ sent_at: lastSentAt }] : [], error: null }]),
+    ...(inFlight.length ? [] : [
+      { data: lastSentAt ? [{ sent_at: lastSentAt }] : [], error: null },
+      { data: contactedAt ? [{ contacted_at: contactedAt }] : [], error: null },
+    ]),
   ];
   const metadata = { sendOrigin: "manual" };
 
-  async function release(before: PaceReads, after: PaceReads = {}, campaignId: string | null = "camp-p") {
+  async function release(before: PaceReads, after: PaceReads = {}, campaignId: string | null = "camp-p", sendError?: Error) {
     const provider = fakeProvider();
+    if (sendError) vi.mocked(provider.sendSms).mockRejectedValue(sendError);
     vi.mocked(getMessagingProvider).mockReturnValue(provider);
     const body = "Hi there, Mel with BMH here. Synthetic text.";
     const updates: unknown[] = [];
@@ -2171,7 +2175,7 @@ describe("releaseQueuedMessage — campaign pace", () => {
         { data: { id: "queued-p" }, error: null }, // sent, or put back
         { data: null, error: null }, // takeover hook read-back
       ],
-      campaigns: Array.from({ length: 4 }, () => ({ data: { status: "active", pace_seconds: PACE_SECONDS }, error: null })),
+      campaigns: Array.from({ length: 5 }, () => ({ data: { status: "active", pace_seconds: PACE_SECONDS }, error: null })),
       contacts: [{ data: CONTACT_ROW, error: null }],
       properties: [{ data: PROPERTY_ROW, error: null }],
     });
@@ -2214,6 +2218,35 @@ describe("releaseQueuedMessage — campaign pace", () => {
       expect.objectContaining({ status: "pending" }),
       { status: "queued", metadata },
     ]);
+  });
+
+  it("holds after an attempt that may have reached the provider, though nothing was marked sent", async () => {
+    const { outcome, provider, updates } = await release({ lastSentAt: "2026-06-15T16:50:00.000Z", contactedAt: "2026-06-15T16:59:00.000Z" });
+    expect(outcome).toEqual({ status: "blocked_not_due", messageId: "queued-p", retryAt: "2026-06-15T17:01:00.000Z" });
+    expect(provider.sendSms).not.toHaveBeenCalled();
+    expect(updates).toEqual([]);
+  });
+
+  it.each([
+    ["transport failure", new ProviderError("synthetic", "sendillo", { transportFailure: true }), true],
+    ["retryable rejection", new ProviderError("synthetic", "sendillo", { status: 429 }), true],
+    ["final rejection", new ProviderError("synthetic", "sendillo", { status: 400 }), true],
+    ["never sent", new ProviderError("synthetic", "sendillo", { notSent: true }), false],
+  ])("%s: records contact with the provider only when there may have been some", async (_name, error, stamped) => {
+    const { provider, updates } = await release({}, {}, "camp-p", error);
+    expect(provider.sendSms).toHaveBeenCalledTimes(1);
+    const last = updates.at(-1) as { metadata: Record<string, unknown> };
+    expect(last.metadata.providerContactedAt).toBe(stamped ? NOW : undefined);
+  });
+
+  it("19:00 passes during the last checks: no provider call, row put back as it was", async () => {
+    const closed = { ok: false, reason: "outside_window", localTime: "19:00", timezone: "America/Chicago" };
+    const open = vi.mocked(checkCampaignSendWindow).getMockImplementation()!;
+    vi.mocked(checkCampaignSendWindow).mockImplementationOnce(open).mockReturnValueOnce(closed as never);
+    const { outcome, provider, updates } = await release({});
+    expect(outcome).toMatchObject({ status: "blocked_quiet_hours", check: closed });
+    expect(provider.sendSms).not.toHaveBeenCalled();
+    expect(updates).toEqual([expect.objectContaining({ status: "pending" }), { status: "queued", metadata }]);
   });
 
   it("does not pace non-campaign texts", async () => {
