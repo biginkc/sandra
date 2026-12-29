@@ -12,6 +12,14 @@ export const QUIET_HOURS_OPEN_HOUR = 8;
 export const QUIET_HOURS_CLOSE_HOUR = 21;
 
 /**
+ * Narrower window for bulk campaign texts only (messages with a
+ * `campaign_id`): [10:00, 19:00) local. Replies, drips and reminders keep
+ * the window above.
+ */
+export const CAMPAIGN_SEND_OPEN_HOUR = 10;
+export const CAMPAIGN_SEND_CLOSE_HOUR = 19;
+
+/**
  * State (USPS 2-letter) -> IANA timezone string. Re-exported for cross-module
  * reuse by the dialer (Jitter Phase 1, migration 058).
  *
@@ -158,6 +166,23 @@ export function checkQuietHours(
   state: string | null | undefined,
   now: Date = currentQuietHoursTime(),
 ): QuietHoursCheck {
+  return checkLocalWindow(state, now, QUIET_HOURS_OPEN_HOUR, QUIET_HOURS_CLOSE_HOUR);
+}
+
+/** Same check as `checkQuietHours`, against the narrower campaign window. */
+export function checkCampaignSendWindow(
+  state: string | null | undefined,
+  now: Date = currentQuietHoursTime(),
+): QuietHoursCheck {
+  return checkLocalWindow(state, now, CAMPAIGN_SEND_OPEN_HOUR, CAMPAIGN_SEND_CLOSE_HOUR);
+}
+
+function checkLocalWindow(
+  state: string | null | undefined,
+  now: Date,
+  openHour: number,
+  closeHour: number,
+): QuietHoursCheck {
   const local = getQuietHoursLocalTime(state, now);
   if (!local) {
     return {
@@ -168,10 +193,8 @@ export function checkQuietHours(
     };
   }
 
-  // Window: [08:00, 21:00).
-  const withinWindow =
-    local.hour >= QUIET_HOURS_OPEN_HOUR &&
-    local.hour < QUIET_HOURS_CLOSE_HOUR;
+  // Open hour inclusive, close hour exclusive.
+  const withinWindow = local.hour >= openHour && local.hour < closeHour;
   if (!withinWindow) {
     return {
       ok: false,

@@ -239,3 +239,31 @@ describe("runSequenceTick routing v2 flag-off rollback", () => {
     expect(reportError).toHaveBeenCalled();
   });
 });
+
+describe("runSequenceTick quiet-hours deferral", () => {
+  it("only moves scheduled_for 30 minutes out: no failure, status or retry metadata change", async () => {
+    vi.clearAllMocks();
+    releaseQueuedMessage.mockReset();
+    releaseQueuedMessage.mockResolvedValue({ status: "blocked_quiet_hours", reason: "outside campaign hours" });
+    const updates: unknown[] = [];
+    const client = {
+      from: vi.fn((table: string) =>
+        table === "messages"
+          ? resultBuilder([{ id: "campaign-row", metadata: null }], null, (method, args) => {
+              if (method === "update") updates.push(args[0]);
+            })
+          : resultBuilder([]),
+      ),
+    } as never;
+
+    const before = Date.now();
+    const summary = await runSequenceTick(client, { budgetMs: 10_000 });
+
+    expect(summary.drainOutcomes).toEqual({ blocked_quiet_hours: 1 });
+    expect(failQueuedMessage).not.toHaveBeenCalled();
+    expect(updates).toEqual([{ scheduled_for: expect.any(String) }]);
+    const deferredMs = Date.parse((updates[0] as { scheduled_for: string }).scheduled_for) - before;
+    expect(deferredMs).toBeGreaterThanOrEqual(30 * 60_000);
+    expect(deferredMs).toBeLessThan(31 * 60_000);
+  });
+});

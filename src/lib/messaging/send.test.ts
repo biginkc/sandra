@@ -31,7 +31,8 @@ vi.mock("./consent", () => ({
 vi.mock("./opt-out-phone", () => ({
   isSmsPhoneSuppressed: vi.fn(),
 }));
-vi.mock("./quiet-hours", () => ({
+vi.mock("./quiet-hours", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./quiet-hours")>()),
   checkQuietHours: vi.fn(),
 }));
 vi.mock("./status-events", () => ({
@@ -2015,4 +2016,101 @@ describe("sendSmsToContact — established sender (SMS_ESTABLISHED_SENDER_ENABLE
       expect(await preview({} as never)).toEqual({ state: "error" });
     });
   });
+});
+
+describe("campaign texts use the 10:00–19:00 recipient-local window", () => {
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof import("./quiet-hours")>("./quiet-hours");
+    vi.mocked(checkQuietHours).mockImplementation(actual.checkQuietHours);
+    vi.useFakeTimers({ toFake: ["Date"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Release a synthetic queued row; the claim returns nothing, so an open
+   *  window stops at "another worker claimed" without a provider call. */
+  async function release(state: string, now: string, campaignId: string | null) {
+    vi.setSystemTime(new Date(now));
+    const provider = fakeProvider();
+    vi.mocked(getMessagingProvider).mockReturnValue(provider);
+    const supabase = fakeSupabase({
+      messages: [
+        {
+          data: {
+            id: "queued-w", status: "queued", provider: provider.providerId, org_id: PROPERTY_ROW.org_id,
+            campaign_id: campaignId, contact_id: CONTACT_ID, property_id: PROPERTY_ID,
+            body: "Hi there, Mel with BMH here. Synthetic text.", from_address: "+18165550145",
+            to_address: CONTACT_ROW.phone_1, scheduled_for: null,
+            metadata: { sendOrigin: campaignId ? "automated" : "manual" },
+          },
+          error: null,
+        },
+        { data: null, error: null }, // queued → pending claim
+      ],
+      campaigns: [{ data: { status: "completed" }, error: null }],
+      contacts: [{ data: CONTACT_ROW, error: null }],
+      properties: [{ data: { ...PROPERTY_ROW, state }, error: null }],
+    });
+    const outcome = await releaseQueuedMessage(supabase, "queued-w");
+    expect(provider.sendSms).not.toHaveBeenCalled();
+    return outcome;
+  }
+
+  const REACHED_CLAIM = { status: "db_error", error: "another worker claimed this queued message" };
+
+  it.each([
+    ["OH", "2026-06-15T13:59:00Z", "09:59"],
+    ["OH", "2026-06-15T23:00:00Z", "19:00"],
+    ["MO", "2026-06-15T14:59:00Z", "09:59"],
+    ["MO", "2026-06-16T00:00:00Z", "19:00"],
+  ])("campaign row in %s at %s (%s local) is blocked, not failed", async (state, now, localTime) => {
+    const outcome = await release(state, now, "camp-w");
+    expect(outcome).toMatchObject({
+      status: "blocked_quiet_hours",
+      check: { reason: "outside_window", localTime },
+      reason: expect.stringContaining("Campaign texts send 10:00–19:00"),
+    });
+  });
+
+  it.each([
+    ["OH", "2026-06-15T14:00:00Z"],
+    ["OH", "2026-06-15T22:59:00Z"],
+    ["MO", "2026-06-15T15:00:00Z"],
+    ["MO", "2026-06-15T23:59:00Z"],
+  ])("campaign row in %s at %s passes the window", async (state, now) => {
+    expect(await release(state, now, "camp-w")).toEqual(REACHED_CLAIM);
+  });
+
+  it.each([
+    ["OH", "2026-06-15T12:30:00Z"],
+    ["OH", "2026-06-16T00:30:00Z"],
+    ["MO", "2026-06-15T13:30:00Z"],
+    ["MO", "2026-06-16T01:30:00Z"],
+  ])("non-campaign queued reply in %s at 08:30 / 20:30 local (%s) still passes", async (state, now) => {
+    expect(await release(state, now, null)).toEqual(REACHED_CLAIM);
+  });
+
+  it.each(["2026-06-15T13:30:00Z", "2026-06-16T01:30:00Z"])(
+    "immediate reply at 08:30 / 20:30 Central (%s) still sends",
+    async (now) => {
+      vi.setSystemTime(new Date(now));
+      const provider = fakeProvider();
+      vi.mocked(getMessagingProvider).mockReturnValue(provider);
+      const supabase = fakeSupabase({
+        contacts: [{ data: CONTACT_ROW, error: null }],
+        properties: [{ data: PROPERTY_ROW, error: null }],
+        messages: [
+          { data: { id: "msg-w" }, error: null },
+          { data: { id: "msg-w" }, error: null },
+        ],
+        webhook_events: [{ data: [], error: null }],
+      });
+      const outcome = await sendSmsToContact(supabase, {
+        origin: "manual", contactId: CONTACT_ID, propertyId: PROPERTY_ID,
+        body: "hello", from: "+18165550145",
+      });
+      expect(outcome.status).toBe("sent");
+    },
+  );
 });

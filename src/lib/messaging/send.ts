@@ -14,7 +14,13 @@ import type { Database, Json } from "@/lib/supabase/types";
 import { reconcileStoredStatusEvents } from "./status-events";
 import { retryReceiptTransaction } from "./receipt-persistence";
 import { getConsentState, getConsentStateStrict, type ConsentState } from "./consent";
-import { checkQuietHours, type QuietHoursCheck } from "./quiet-hours";
+import {
+  CAMPAIGN_SEND_CLOSE_HOUR,
+  CAMPAIGN_SEND_OPEN_HOUR,
+  checkCampaignSendWindow,
+  checkQuietHours,
+  type QuietHoursCheck,
+} from "./quiet-hours";
 import {
   getSenderInventoryState,
   loadCampaignDeliverySettings,
@@ -842,11 +848,11 @@ async function sendSmsToContactInner(
   }
 
   // 4. Quiet hours.
-  const quiet = checkQuietHours(propertyResult.data.state);
+  const quiet = checkSendWindow(propertyResult.data.state, input.campaignId);
   if (!quiet.ok) {
     return preserveRepSmsPreDispatchFailure(input, {
       status: "blocked_quiet_hours",
-      reason: quietMessage(quiet),
+      reason: quietMessage(quiet, input.campaignId),
       check: quiet,
     });
   }
@@ -2013,11 +2019,12 @@ async function releaseQueuedMessageInner(
   }
 
   // Quiet-hours re-check — dominant reason to queue in the first place.
-  const quiet = checkQuietHours(propertyResult.data?.state ?? null);
+  // Campaign rows use the narrower campaign window.
+  const quiet = checkSendWindow(propertyResult.data?.state ?? null, msg.campaign_id);
   if (!quiet.ok) {
     return {
       status: "blocked_quiet_hours",
-      reason: quietMessage(quiet),
+      reason: quietMessage(quiet, msg.campaign_id),
       check: quiet,
     };
   }
@@ -2690,10 +2697,23 @@ function consentMessage(state: ConsentState): string {
   }
 }
 
-function quietMessage(check: QuietHoursCheck): string {
+function checkSendWindow(
+  state: string | null,
+  campaignId: string | null | undefined,
+): QuietHoursCheck {
+  return campaignId ? checkCampaignSendWindow(state) : checkQuietHours(state);
+}
+
+function quietMessage(
+  check: QuietHoursCheck,
+  campaignId: string | null | undefined,
+): string {
   if (check.ok) return "OK to send.";
   if (check.reason === "unknown_state") {
     return "Property has no US state — can't determine local time. Add state and retry.";
+  }
+  if (campaignId) {
+    return `Outside campaign hours — it's ${check.localTime} local (${check.zone}). Campaign texts send ${CAMPAIGN_SEND_OPEN_HOUR}:00–${CAMPAIGN_SEND_CLOSE_HOUR}:00.`;
   }
   return `Quiet hours — it's ${check.localTime} local (${check.zone}). TCPA window is 08:00–21:00.`;
 }
