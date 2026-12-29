@@ -786,24 +786,24 @@ describe("computeDrain — uncapped continuous ramp", () => {
   // preview math uses.
   const NINE_AM_PT = new Date("2026-04-23T17:00:00Z");
 
-  it("counts quiet-window (9 PM – 8 AM PT) slots across EVERY night the ramp crosses", () => {
-    // 30 messages at 1h pacing from 9 AM PT: slots land at 9 AM..8 PM
-    // (sendable), 9 PM..7 AM (11 quiet slots), then 8 AM..2 PM next day
-    // (sendable again).
+  it("counts slots outside the 10 AM – 7 PM PT campaign window across EVERY night the ramp crosses", () => {
+    // 30 messages at 1h pacing from 9 AM PT: 9 AM (too early),
+    // 10 AM..6 PM (sendable), 7 PM..9 AM (15 blocked slots), then
+    // 10 AM..2 PM next day (sendable again).
     const drain = computeDrain({
       total: 30,
       paceSeconds: 3600,
       now: NINE_AM_PT,
     });
-    expect(drain.pastCutoffCount).toBe(11);
+    expect(drain.pastCutoffCount).toBe(16);
     expect(drain.perDay).toEqual([{ dayLabel: "Queued", count: 30 }]);
   });
 
-  it("reports zero quiet-window slots when the ramp finishes before 9 PM PT", () => {
+  it("reports zero blocked slots when the ramp stays inside 10 AM – 7 PM PT", () => {
     const drain = computeDrain({
       total: 10,
       paceSeconds: 8,
-      now: NINE_AM_PT,
+      now: new Date(NINE_AM_PT.getTime() + 3_600_000),
     });
     expect(drain.pastCutoffCount).toBe(0);
   });

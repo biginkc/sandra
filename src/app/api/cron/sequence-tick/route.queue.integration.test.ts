@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const telemetry = vi.hoisted(() => ({ reportError: vi.fn() }));
 vi.mock("@/lib/errors/report", () => ({ reportError: telemetry.reportError }));
 
+import { ProviderError } from "@/lib/errors/classes";
 import { createTestClient } from "@tests/integration/client";
 import { getCanonicalTestOrgId } from "@tests/integration/fixtures/multi-user";
 import { resetTenantTables } from "@tests/integration/reset";
@@ -17,6 +18,7 @@ import {
 } from "@tests/integration/delivery";
 
 import { DRAIN_BATCH_SIZE, runSequenceTick } from "./handlers";
+import { releaseQueuedMessage } from "@/lib/messaging/send";
 import type { Json } from "@/lib/supabase/types";
 import type { SmsOutboundInput, SmsSendResult } from "@/lib/messaging/types";
 
@@ -39,6 +41,9 @@ function fakeQuery(result: FakeQueryResult) {
     select: () => query,
     eq: () => query,
     not: () => query,
+    is: () => query,
+    neq: () => query,
+    lt: () => query,
     lte: () => query,
     order: () => query,
     limit: () => Promise.resolve(result),
@@ -658,6 +663,188 @@ describe("runSequenceTick — queue drain (integration)", () => {
     expect(new Date(msg!.scheduled_for!).getTime()).toBeGreaterThan(
       QUIET_NOW.getTime(),
     );
+  });
+
+  it("releases overdue campaign rows one per pace interval, skipping closed time zones and never delaying replies", async () => {
+    // 10:30am Eastern / 9:30am Central. sent_at is the real database clock,
+    // so keep the pinned app clock ahead of it.
+    vi.useRealTimers();
+    const start = new Date(Date.UTC(new Date().getUTCFullYear() + 1, 5, 15, 14, 30));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+
+    const orgId = await getOrgId();
+    const campaignIds: string[] = [];
+    for (const name of ["Pace A", "Pace B"]) {
+      const { data, error } = await supabase
+        .from("campaigns")
+        .insert({ org_id: orgId, name, channel: "sms", status: "completed", pace_seconds: 100 })
+        .select("id")
+        .single();
+      if (!data) throw new Error(`campaign seed failed: ${error?.message}`);
+      campaignIds.push(data.id);
+    }
+    const seed = async (phone: string, state: string, campaignId: string | null, overdueMinutes: number) => {
+      const lead = await seedLead({ phone, state });
+      const id = await seedQueuedMessage({
+        ...lead,
+        toPhone: phone,
+        scheduledFor: new Date(start.getTime() - overdueMinutes * 60_000),
+        metadata: { sendOrigin: campaignId ? "automated" : "manual" },
+      });
+      if (campaignId) {
+        const { error } = await supabase.from("messages").update({ campaign_id: campaignId }).eq("id", id);
+        if (error) throw new Error(error.message);
+      }
+      return id;
+    };
+    const [a, b] = campaignIds;
+    // Central (closed) row is the oldest, so it must not block Indiana.
+    const central = await seed("+18165550301", "MO", a, 600);
+    for (let i = 0; i < 5; i += 1) await seed(`+1317555031${i}`, "IN", a, 500 - i);
+    for (let i = 0; i < 5; i += 1) await seed(`+1317555032${i}`, "IN", b, 500 - i);
+    await seed("+18165550330", "MO", null, 1);
+
+    const waits: number[] = [];
+    const summary = await runSequenceTick(supabase, {
+      sleep: async (ms) => {
+        waits.push(ms);
+        vi.setSystemTime(Date.now() + ms);
+      },
+    });
+
+    const sentTo = getMockMessageLog().map((m) => m.to);
+    expect(sentTo[0]).toBe("+18165550330");
+    // 240-second tick at one text per 100 seconds: 0s, 100s, 200s per campaign.
+    expect(sentTo.filter((to) => to.startsWith("+1317555031"))).toEqual(["+13175550310", "+13175550311", "+13175550312"]);
+    expect(sentTo.filter((to) => to.startsWith("+1317555032"))).toEqual(["+13175550320", "+13175550321", "+13175550322"]);
+    expect(waits).toHaveLength(2);
+    expect(summary.drained).toBe(7);
+    const { data: waiting } = await supabase.from("messages").select("status, scheduled_for").eq("id", central).single();
+    expect(waiting!.status).toBe("queued");
+    expect(Date.parse(waiting!.scheduled_for!)).toBe(start.getTime() - 600 * 60_000);
+  });
+
+  it("landline and suppressed rows fail and step aside; a paused campaign is skipped untouched", async () => {
+    vi.useRealTimers();
+    // 10:30am Central; ahead of the real clock that stamps sent_at.
+    const start = new Date(Date.UTC(new Date().getUTCFullYear() + 1, 5, 15, 15, 30));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+
+    const orgId = await getOrgId();
+    const addCampaign = async (name: string, status: string) => {
+      const { data, error } = await supabase
+        .from("campaigns")
+        .insert({ org_id: orgId, name, channel: "sms", status, pace_seconds: 50 })
+        .select("id")
+        .single();
+      if (!data) throw new Error(`campaign seed failed: ${error?.message}`);
+      return data.id;
+    };
+    const seed = async (phone: string, campaignId: string, overdueMinutes: number) => {
+      const lead = await seedLead({ phone });
+      const id = await seedQueuedMessage({
+        ...lead,
+        toPhone: phone,
+        scheduledFor: new Date(start.getTime() - overdueMinutes * 60_000),
+        metadata: { sendOrigin: "automated" },
+      });
+      const { error } = await supabase.from("messages").update({ campaign_id: campaignId }).eq("id", id);
+      if (error) throw new Error(error.message);
+      return { ...lead, id };
+    };
+    const live = await addCampaign("Live", "completed");
+    const held = await addCampaign("Held", "paused");
+    const landline = await seed("+18165550350", live, 500);
+    await supabase.from("contacts").update({ phone_1_type: "landline" }).eq("id", landline.contactId);
+    const suppressed = await seed("+18165550351", live, 499);
+    await supabase.from("properties").update({ outreach_dispo: "nurture" }).eq("id", suppressed.propertyId);
+    for (let i = 2; i < 8; i += 1) await seed(`+1816555035${i}`, live, 498 - i);
+    for (let i = 0; i < 5; i += 1) await seed(`+1816555036${i}`, held, 600 - i);
+    const heldRows = async () =>
+      (await supabase.from("messages").select("id, status, scheduled_for, metadata").eq("campaign_id", held).order("id")).data;
+    const before = await heldRows();
+
+    const summary = await runSequenceTick(supabase, {
+      sleep: async (ms) => { vi.setSystemTime(Date.now() + ms); },
+    });
+
+    // Slots at 0, 50, 100, 150 and 200 seconds: two blocked, three sent.
+    expect(getMockMessageLog().map((m) => m.to)).toEqual(["+18165550352", "+18165550353", "+18165550354"]);
+    expect(summary.dueMessagesSelected).toBe(5);
+    expect(summary.drainOutcomes).toMatchObject({ blocked_landline: 1, blocked_automated_suppressed: 1, sent: 3 });
+    const { data: blocked } = await supabase.from("messages").select("status").in("id", [landline.id, suppressed.id]);
+    expect(blocked!.map((row) => row.status)).toEqual(["failed", "failed"]);
+    expect(before).toHaveLength(5);
+    expect(await heldRows()).toEqual(before);
+  });
+
+  it("pace guard holds a campaign row right after the campaign's last send, and across overlapping releases", async () => {
+    vi.useRealTimers();
+    vi.stubEnv("E2E_QUIET_HOURS_NOW", "2026-06-15T17:00:00Z");
+    try {
+      const orgId = await getOrgId();
+      const { data: campaign } = await supabase
+        .from("campaigns")
+        .insert({ org_id: orgId, name: "Pace guard", channel: "sms", status: "completed", pace_seconds: 600 })
+        .select("id")
+        .single();
+      const ids: string[] = [];
+      for (let i = 0; i < 4; i += 1) {
+        const phone = `+1816555034${i}`;
+        const lead = await seedLead({ phone, state: "MO" });
+        const id = await seedQueuedMessage({ ...lead, toPhone: phone, scheduledFor: new Date(Date.now() - 60_000), metadata: { sendOrigin: "automated" } });
+        await supabase.from("messages").update({ campaign_id: campaign!.id }).eq("id", id);
+        ids.push(id);
+      }
+      const outcomes = await Promise.all(ids.map((id) => releaseQueuedMessage(supabase, id)));
+      expect(outcomes.filter((o) => o.status === "sent").length).toBeLessThanOrEqual(1);
+      expect(outcomes.every((o) => o.status === "sent" || o.status === "blocked_not_due")).toBe(true);
+      expect(getMockMessageLog().length).toBeLessThanOrEqual(1);
+
+      // Whoever is left: at most one text in this pace interval, all others still queued.
+      for (const id of ids) await releaseQueuedMessage(supabase, id);
+      expect(getMockMessageLog()).toHaveLength(1);
+      const { data: rows } = await supabase.from("messages").select("status").eq("campaign_id", campaign!.id);
+      expect(rows!.map((r) => r.status).sort()).toEqual(["queued", "queued", "queued", "sent"]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("an attempt with an unknown result uses up the pace interval across cron runs", async () => {
+    const start = Date.parse("2026-06-15T16:03:40Z");
+    vi.setSystemTime(start);
+    const { data: campaign } = await supabase
+      .from("campaigns")
+      .insert({ org_id: await getOrgId(), name: "Unknown result", channel: "sms", status: "completed", pace_seconds: 600 })
+      .select("id")
+      .single();
+    for (const [i, phone] of ["+18165550370", "+18165550371"].entries()) {
+      const lead = await seedLead({ phone });
+      const id = await seedQueuedMessage({ ...lead, toPhone: phone, scheduledFor: new Date(start - 3_600_000 + i), metadata: { sendOrigin: "automated" } });
+      await supabase.from("messages").update({ campaign_id: campaign!.id }).eq("id", id);
+    }
+    const calls: Array<[string, number]> = [];
+    vi.spyOn(MockMessagingProvider.prototype, "sendSms").mockImplementation(async function (
+      this: MockMessagingProvider,
+      input: SmsOutboundInput,
+    ): Promise<SmsSendResult> {
+      calls.push([input.to, Date.now() - start]);
+      if (calls.length === 1) throw new ProviderError("synthetic timeout", "sendillo", { transportFailure: true });
+      return originalMockSend.call(this, input);
+    });
+    const tickAt = async (seconds: number) => {
+      vi.setSystemTime(start + seconds * 1000);
+      return runSequenceTick(supabase, { sleep: async (ms) => { vi.setSystemTime(Date.now() + ms); } });
+    };
+
+    expect((await tickAt(0)).drainOutcomes.provider_unknown).toBe(1);
+    // 10:05:00 local minus 10:03:40 is 80 seconds: far too soon.
+    expect((await tickAt(80)).drainOutcomes).toEqual({ blocked_not_due: 1 });
+    await tickAt(380);
+    expect(calls).toEqual([["+18165550370", 0], ["+18165550371", 600_000]]);
   });
 
   it("defers transient provider failures without terminal-failing queued rows", async () => {

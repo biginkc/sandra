@@ -14,6 +14,12 @@ import type { Database, Json } from "@/lib/supabase/types";
 import { reconcileStoredStatusEvents } from "./status-events";
 import { retryReceiptTransaction } from "./receipt-persistence";
 import { getConsentState, getConsentStateStrict, type ConsentState } from "./consent";
+import {
+  CAMPAIGN_SEND_CLOSE_HOUR,
+  CAMPAIGN_SEND_OPEN_HOUR,
+  checkCampaignSendWindow,
+} from "./campaign-send-window";
+import { campaignPaceRetryAt } from "./campaign-pace";
 import { checkQuietHours, type QuietHoursCheck } from "./quiet-hours";
 import {
   getSenderInventoryState,
@@ -842,11 +848,11 @@ async function sendSmsToContactInner(
   }
 
   // 4. Quiet hours.
-  const quiet = checkQuietHours(propertyResult.data.state);
+  const quiet = checkSendWindow(propertyResult.data.state, input.campaignId);
   if (!quiet.ok) {
     return preserveRepSmsPreDispatchFailure(input, {
       status: "blocked_quiet_hours",
-      reason: quietMessage(quiet),
+      reason: quietMessage(quiet, input.campaignId),
       check: quiet,
     });
   }
@@ -2013,14 +2019,37 @@ async function releaseQueuedMessageInner(
   }
 
   // Quiet-hours re-check — dominant reason to queue in the first place.
-  const quiet = checkQuietHours(propertyResult.data?.state ?? null);
+  // Campaign rows use the narrower campaign window.
+  const quiet = checkSendWindow(propertyResult.data?.state ?? null, msg.campaign_id);
   if (!quiet.ok) {
     return {
       status: "blocked_quiet_hours",
-      reason: quietMessage(quiet),
+      reason: quietMessage(quiet, msg.campaign_id),
       check: quiet,
     };
   }
+
+  // Campaign pace: never release sooner than one pace interval after the
+  // campaign's previous text, however large the overdue backlog is.
+  const checkPace = async (): Promise<Extract<
+    SendSmsOutcome,
+    { status: "blocked_not_due" | "db_error" }
+  > | null> => {
+    if (!msg.campaign_id) return null;
+    const pace = await campaignPaceRetryAt(supabase, {
+      campaignId: msg.campaign_id,
+      messageId: msg.id,
+      pendingStaleMs: PROVIDER_PENDING_STALE_MS,
+    });
+    if (pace.error) {
+      return { status: "db_error", messageId: msg.id, error: `campaign pace lookup failed: ${pace.error}` };
+    }
+    return pace.retryAt
+      ? { status: "blocked_not_due", messageId: msg.id, retryAt: pace.retryAt }
+      : null;
+  };
+  const paceBlock = await checkPace();
+  if (paceBlock) return paceBlock;
 
   // Flip queued → pending atomically to prevent a concurrent tick from
   // double-sending. The `eq("status", "queued")` guard means the UPDATE
@@ -2157,6 +2186,21 @@ async function releaseQueuedMessageInner(
     };
   }
 
+  // Re-check pace now that this row is claimed: an overlapping worker may
+  // have claimed another row of the same campaign. Put this one back as it was.
+  const unclaim = async <T extends SendSmsOutcome>(
+    outcome: T,
+  ): Promise<T | Extract<SendSmsOutcome, { status: "db_error" }>> => {
+    const { error } = await supabase
+      .from("messages")
+      .update({ status: "queued", metadata: msg.metadata })
+      .eq("id", msg.id)
+      .eq("status", "pending");
+    return error ? { status: "db_error", messageId: msg.id, error: error.message } : outcome;
+  };
+  const claimedPaceBlock = await checkPace();
+  if (claimedPaceBlock) return unclaim(claimedPaceBlock);
+
   // Final automated-boundary re-check — immediately before the provider
   // call, on FRESH state. Provenance is read off the row itself (stamped
   // at enqueue time in `queueForLater`), since a bulk-campaign row and a
@@ -2216,6 +2260,7 @@ async function releaseQueuedMessageInner(
     }
   }
 
+  let providerCallStarted = false;
   let providerAccepted = false;
   let acceptedExternalId: string | undefined;
   try {
@@ -2291,6 +2336,19 @@ async function releaseQueuedMessageInner(
         };
       }
     }
+    // The checks above take time, so 19:00 may have passed since the first
+    // window check. Nothing may be awaited between here and the provider call.
+    if (msg.campaign_id) {
+      const windowNow = checkSendWindow(propertyResult.data?.state ?? null, msg.campaign_id);
+      if (!windowNow.ok) {
+        return unclaim({
+          status: "blocked_quiet_hours",
+          reason: quietMessage(windowNow, msg.campaign_id),
+          check: windowNow,
+        });
+      }
+    }
+    providerCallStarted = true;
     const result = await provider.sendSms({
       to: msg.to_address,
       body: claimed.body,
@@ -2348,9 +2406,16 @@ async function releaseQueuedMessageInner(
         error: message,
       };
     }
+    // Unless the adapter proved nothing went out, this attempt uses up the
+    // campaign's pace interval. Read by campaignPaceRetryAt.
+    const contactStamp =
+      providerCallStarted && !(e instanceof ProviderError && e.details?.notSent === true)
+        ? { providerContactedAt: new Date().toISOString() }
+        : {};
     if (isAmbiguousProviderError(e)) {
       const unknownMetadata = {
         ...(currentMetadata ?? {}),
+        ...contactStamp,
         providerOutcome: "provider_unknown",
         providerAttempt: {
           pendingAt,
@@ -2378,7 +2443,7 @@ async function releaseQueuedMessageInner(
         error: message,
       };
     }
-    const retry = buildProviderRetryUpdate(e, currentMetadata);
+    const retry = buildProviderRetryUpdate(e, { ...(currentMetadata ?? {}), ...contactStamp });
     if (retry.defer) {
       const pauseForRetry = await campaignIsPaused(supabase, msg.campaign_id);
       if (pauseForRetry.error) {
@@ -2690,10 +2755,23 @@ function consentMessage(state: ConsentState): string {
   }
 }
 
-function quietMessage(check: QuietHoursCheck): string {
+function checkSendWindow(
+  state: string | null,
+  campaignId: string | null | undefined,
+): QuietHoursCheck {
+  return campaignId ? checkCampaignSendWindow(state) : checkQuietHours(state);
+}
+
+function quietMessage(
+  check: QuietHoursCheck,
+  campaignId: string | null | undefined,
+): string {
   if (check.ok) return "OK to send.";
   if (check.reason === "unknown_state") {
     return "Property has no US state — can't determine local time. Add state and retry.";
+  }
+  if (campaignId) {
+    return `Outside campaign hours — it's ${check.localTime} local (${check.zone}). Campaign texts send ${CAMPAIGN_SEND_OPEN_HOUR}:00–${CAMPAIGN_SEND_CLOSE_HOUR}:00.`;
   }
   return `Quiet hours — it's ${check.localTime} local (${check.zone}). TCPA window is 08:00–21:00.`;
 }

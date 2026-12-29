@@ -11,6 +11,8 @@ import {
 } from "@/lib/messaging/send";
 import type { Database, Json } from "@/lib/supabase/types";
 
+import { drainCampaignMessages } from "./campaign-drain";
+
 /**
  * Vercel cron → `/api/cron/sequence-tick` every 5 minutes.
  *
@@ -107,7 +109,12 @@ async function handle(request: Request) {
  */
 export async function runSequenceTick(
   supabase: ReturnType<typeof createServiceRoleClient>,
-  opts: { budgetMs?: number; drainLimit?: number } = {},
+  opts: {
+    budgetMs?: number;
+    drainLimit?: number;
+    /** Test seam: how the campaign drain waits for its next slot. */
+    sleep?: (ms: number) => Promise<void>;
+  } = {},
 ): Promise<{
   processed: number;
   outcomes: Record<string, number>;
@@ -299,11 +306,14 @@ export async function runSequenceTick(
   // release time; unreleasable messages (opted-out, quiet hours) are
   // left queued for the next tick. Stops at the time budget so the
   // platform never kills us mid-release; whatever is left stays
-  // cleanly `queued` for the next tick.
+  // cleanly `queued` for the next tick. Campaign texts are released
+  // separately below, at their own pace, so a campaign backlog never takes
+  // these slots.
   const { data: dueMessagesPage, error: dueMessagesError } = await supabase
     .from("messages")
     .select("id")
     .eq("status", "queued")
+    .is("campaign_id", null)
     .lte("scheduled_for", nowIso)
     .not("scheduled_for", "is", null)
     .order("scheduled_for", { ascending: true })
@@ -359,11 +369,22 @@ export async function runSequenceTick(
     }
   }
 
+  const campaigns = await drainCampaignMessages(supabase, {
+    remainingMs: () => budgetMs - (Date.now() - startedAt),
+    limit: drainLimit,
+    deferMs: BLOCKED_DEFER_MS,
+    sleep: opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+  });
+  for (const [status, count] of Object.entries(campaigns.outcomes)) {
+    drainOutcomes[status] = (drainOutcomes[status] ?? 0) + count;
+  }
+  drained += campaigns.outcomes.sent ?? 0;
+
   return {
     processed,
     outcomes,
     drained,
-    dueMessagesSelected: dueMessages.length,
+    dueMessagesSelected: dueMessages.length + campaigns.attempts,
     drainLimitHit,
     drainOutcomes,
     stalePendingFailed,

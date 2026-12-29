@@ -31,8 +31,13 @@ vi.mock("./consent", () => ({
 vi.mock("./opt-out-phone", () => ({
   isSmsPhoneSuppressed: vi.fn(),
 }));
-vi.mock("./quiet-hours", () => ({
+vi.mock("./quiet-hours", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./quiet-hours")>()),
   checkQuietHours: vi.fn(),
+}));
+vi.mock("./campaign-send-window", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./campaign-send-window")>()),
+  checkCampaignSendWindow: vi.fn(),
 }));
 vi.mock("./status-events", () => ({
   reconcileStoredStatusEvents: vi.fn().mockResolvedValue(undefined),
@@ -55,6 +60,7 @@ import { getMessagingProvider } from "./registry";
 import { getConsentState, getConsentStateStrict } from "./consent";
 import { isSmsPhoneSuppressed } from "./opt-out-phone";
 import { checkQuietHours } from "./quiet-hours";
+import { checkCampaignSendWindow } from "./campaign-send-window";
 import { ensureConversationIdForThread } from "@/lib/messages/threading";
 
 const CONTACT_ID = "11111111-1111-1111-1111-111111111111";
@@ -69,6 +75,7 @@ function chain(result: { data: unknown; error: { message: string } | null }) {
     eq: () => builder,
     neq: () => builder,
     in: () => builder,
+    gte: () => builder,
     not: () => builder,
     order: () => builder,
     limit: () => builder,
@@ -148,6 +155,11 @@ beforeEach(() => {
     localTime: "10:00",
     zone: "America/Chicago",
   } as never);
+  vi.mocked(checkCampaignSendWindow).mockReturnValue({
+    ok: true,
+    localTime: "10:00",
+    zone: "America/Chicago",
+  });
   vi.mocked(ensureConversationIdForThread).mockResolvedValue("conv-1");
 });
 
@@ -1526,7 +1538,7 @@ describe("releaseQueuedMessage — open stop-texting / hostile hold", () => {
   }
   function releaseSupabase(fresh: Record<string, unknown>, final: Record<string, unknown> = fresh) {
     return fakeSupabase({
-      messages: Array.from({ length: 8 }, (_, i) =>
+      messages: Array.from({ length: 12 }, (_, i) =>
         i === 0 ? { data: queuedRow("camp-1"), error: null } : { data: { id: "queued-h", body: queuedRow("camp-1").body }, error: null }),
       campaigns: Array.from({ length: 4 }, () => ({ data: { status: "active", paused_at: null }, error: null })),
       contacts: [{ data: CONTACT_ROW, error: null }, { data: { do_not_contact: false, sms_opted_out: false }, error: null }],
@@ -2014,5 +2026,232 @@ describe("sendSmsToContact — established sender (SMS_ESTABLISHED_SENDER_ENABLE
       vi.mocked(getMessagingProvider).mockImplementationOnce(() => { throw new Error("misconfigured"); });
       expect(await preview({} as never)).toEqual({ state: "error" });
     });
+  });
+});
+
+describe("campaign texts use the 10:00–19:00 recipient-local window", () => {
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof import("./quiet-hours")>("./quiet-hours");
+    vi.mocked(checkQuietHours).mockImplementation(actual.checkQuietHours);
+    const campaign = await vi.importActual<typeof import("./campaign-send-window")>("./campaign-send-window");
+    vi.mocked(checkCampaignSendWindow).mockImplementation(campaign.checkCampaignSendWindow);
+    vi.useFakeTimers({ toFake: ["Date"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Release a synthetic queued row; the claim returns nothing, so an open
+   *  window stops at "another worker claimed" without a provider call. */
+  async function release(state: string, now: string, campaignId: string | null) {
+    vi.setSystemTime(new Date(now));
+    const provider = fakeProvider();
+    vi.mocked(getMessagingProvider).mockReturnValue(provider);
+    const supabase = fakeSupabase({
+      messages: [
+        {
+          data: {
+            id: "queued-w", status: "queued", provider: provider.providerId, org_id: PROPERTY_ROW.org_id,
+            campaign_id: campaignId, contact_id: CONTACT_ID, property_id: PROPERTY_ID,
+            body: "Hi there, Mel with BMH here. Synthetic text.", from_address: "+18165550145",
+            to_address: CONTACT_ROW.phone_1, scheduled_for: null,
+            metadata: { sendOrigin: campaignId ? "automated" : "manual" },
+          },
+          error: null,
+        },
+        ...(campaignId ? [{ data: [], error: null }, { data: [], error: null }, { data: [], error: null }] : []), // pace: in flight, last sent, last contact
+        { data: null, error: null }, // queued → pending claim
+      ],
+      campaigns: [
+        { data: { status: "completed" }, error: null },
+        { data: { pace_seconds: 60 }, error: null },
+      ],
+      contacts: [{ data: CONTACT_ROW, error: null }],
+      properties: [{ data: { ...PROPERTY_ROW, state }, error: null }],
+    });
+    const outcome = await releaseQueuedMessage(supabase, "queued-w");
+    expect(provider.sendSms).not.toHaveBeenCalled();
+    return outcome;
+  }
+
+  const REACHED_CLAIM = { status: "db_error", error: "another worker claimed this queued message" };
+
+  it.each([
+    ["OH", "2026-06-15T13:59:00Z", "09:59"],
+    ["OH", "2026-06-15T23:00:00Z", "19:00"],
+    ["MO", "2026-06-15T14:59:00Z", "09:59"],
+    ["MO", "2026-06-16T00:00:00Z", "19:00"],
+  ])("campaign row in %s at %s (%s local) is blocked, not failed", async (state, now, localTime) => {
+    const outcome = await release(state, now, "camp-w");
+    expect(outcome).toMatchObject({
+      status: "blocked_quiet_hours",
+      check: { reason: "outside_window", localTime },
+      reason: expect.stringContaining("Campaign texts send 10:00–19:00"),
+    });
+  });
+
+  it.each([
+    ["OH", "2026-06-15T14:00:00Z"],
+    ["OH", "2026-06-15T22:59:00Z"],
+    ["MO", "2026-06-15T15:00:00Z"],
+    ["MO", "2026-06-15T23:59:00Z"],
+  ])("campaign row in %s at %s passes the window", async (state, now) => {
+    expect(await release(state, now, "camp-w")).toEqual(REACHED_CLAIM);
+  });
+
+  it.each([
+    ["OH", "2026-06-15T12:30:00Z"],
+    ["OH", "2026-06-16T00:30:00Z"],
+    ["MO", "2026-06-15T13:30:00Z"],
+    ["MO", "2026-06-16T01:30:00Z"],
+  ])("non-campaign queued reply in %s at 08:30 / 20:30 local (%s) still passes", async (state, now) => {
+    expect(await release(state, now, null)).toEqual(REACHED_CLAIM);
+  });
+
+  it.each(["2026-06-15T13:30:00Z", "2026-06-16T01:30:00Z"])(
+    "immediate reply at 08:30 / 20:30 Central (%s) still sends",
+    async (now) => {
+      vi.setSystemTime(new Date(now));
+      const provider = fakeProvider();
+      vi.mocked(getMessagingProvider).mockReturnValue(provider);
+      const supabase = fakeSupabase({
+        contacts: [{ data: CONTACT_ROW, error: null }],
+        properties: [{ data: PROPERTY_ROW, error: null }],
+        messages: [
+          { data: { id: "msg-w" }, error: null },
+          { data: { id: "msg-w" }, error: null },
+        ],
+        webhook_events: [{ data: [], error: null }],
+      });
+      const outcome = await sendSmsToContact(supabase, {
+        origin: "manual", contactId: CONTACT_ID, propertyId: PROPERTY_ID,
+        body: "hello", from: "+18165550145",
+      });
+      expect(outcome.status).toBe("sent");
+    },
+  );
+});
+
+describe("releaseQueuedMessage — campaign pace", () => {
+  const NOW = "2026-06-15T17:00:00.000Z";
+  const PACE_SECONDS = 120;
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(NOW));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  type PaceReads = { inFlight?: unknown[]; lastSentAt?: string; contactedAt?: string };
+  const paceRows = ({ inFlight = [], lastSentAt, contactedAt }: PaceReads) => [
+    { data: inFlight, error: null },
+    ...(inFlight.length ? [] : [
+      { data: lastSentAt ? [{ sent_at: lastSentAt }] : [], error: null },
+      { data: contactedAt ? [{ contacted_at: contactedAt }] : [], error: null },
+    ]),
+  ];
+  const metadata = { sendOrigin: "manual" };
+
+  async function release(before: PaceReads, after: PaceReads = {}, campaignId: string | null = "camp-p", sendError?: Error) {
+    const provider = fakeProvider();
+    if (sendError) vi.mocked(provider.sendSms).mockRejectedValue(sendError);
+    vi.mocked(getMessagingProvider).mockReturnValue(provider);
+    const body = "Hi there, Mel with BMH here. Synthetic text.";
+    const updates: unknown[] = [];
+    const supabase = fakeSupabase({
+      messages: [
+        {
+          data: {
+            id: "queued-p", status: "queued", provider: provider.providerId, org_id: PROPERTY_ROW.org_id,
+            campaign_id: campaignId, contact_id: CONTACT_ID, property_id: PROPERTY_ID, body,
+            from_address: "+18165550145", to_address: CONTACT_ROW.phone_1, scheduled_for: null, metadata,
+          },
+          error: null,
+        },
+        ...(campaignId ? paceRows(before) : []),
+        { data: { id: "queued-p", body }, error: null }, // claim
+        ...(campaignId ? paceRows(after) : []),
+        { data: { id: "queued-p" }, error: null }, // sent, or put back
+        { data: null, error: null }, // takeover hook read-back
+      ],
+      campaigns: Array.from({ length: 5 }, () => ({ data: { status: "active", pace_seconds: PACE_SECONDS }, error: null })),
+      contacts: [{ data: CONTACT_ROW, error: null }],
+      properties: [{ data: PROPERTY_ROW, error: null }],
+    });
+    const from = supabase.from;
+    supabase.from = (table: string) => {
+      const builder = from(table);
+      builder.update = (payload: unknown) => {
+        updates.push(payload);
+        return builder;
+      };
+      return builder;
+    };
+    return { outcome: await releaseQueuedMessage(supabase, "queued-p"), provider, updates };
+  }
+
+  it("holds a text until one full pace interval after the campaign's last one, without touching the row", async () => {
+    const { outcome, provider, updates } = await release({ lastSentAt: "2026-06-15T16:59:00.000Z" });
+    expect(outcome).toEqual({ status: "blocked_not_due", messageId: "queued-p", retryAt: "2026-06-15T17:01:00.000Z" });
+    expect(provider.sendSms).not.toHaveBeenCalled();
+    expect(updates).toEqual([]);
+  });
+
+  it("sends once exactly one interval has passed", async () => {
+    const { outcome, provider } = await release({ lastSentAt: "2026-06-15T16:58:00.000Z" });
+    expect(outcome.status).toBe("sent");
+    expect(provider.sendSms).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds while another text of the campaign is in flight", async () => {
+    const { outcome, provider } = await release({ inFlight: [{ id: "other" }] });
+    expect(outcome).toMatchObject({ status: "blocked_not_due", retryAt: "2026-06-15T17:02:00.000Z" });
+    expect(provider.sendSms).not.toHaveBeenCalled();
+  });
+
+  it("overlapping workers: puts the claimed row back as it was when another claim appears", async () => {
+    const { outcome, provider, updates } = await release({}, { inFlight: [{ id: "other" }] });
+    expect(outcome.status).toBe("blocked_not_due");
+    expect(provider.sendSms).not.toHaveBeenCalled();
+    expect(updates).toEqual([
+      expect.objectContaining({ status: "pending" }),
+      { status: "queued", metadata },
+    ]);
+  });
+
+  it("holds after an attempt that may have reached the provider, though nothing was marked sent", async () => {
+    const { outcome, provider, updates } = await release({ lastSentAt: "2026-06-15T16:50:00.000Z", contactedAt: "2026-06-15T16:59:00.000Z" });
+    expect(outcome).toEqual({ status: "blocked_not_due", messageId: "queued-p", retryAt: "2026-06-15T17:01:00.000Z" });
+    expect(provider.sendSms).not.toHaveBeenCalled();
+    expect(updates).toEqual([]);
+  });
+
+  it.each([
+    ["transport failure", new ProviderError("synthetic", "sendillo", { transportFailure: true }), true],
+    ["retryable rejection", new ProviderError("synthetic", "sendillo", { status: 429 }), true],
+    ["final rejection", new ProviderError("synthetic", "sendillo", { status: 400 }), true],
+    ["never sent", new ProviderError("synthetic", "sendillo", { notSent: true }), false],
+  ])("%s: records contact with the provider only when there may have been some", async (_name, error, stamped) => {
+    const { provider, updates } = await release({}, {}, "camp-p", error);
+    expect(provider.sendSms).toHaveBeenCalledTimes(1);
+    const last = updates.at(-1) as { metadata: Record<string, unknown> };
+    expect(last.metadata.providerContactedAt).toBe(stamped ? NOW : undefined);
+  });
+
+  it("19:00 passes during the last checks: no provider call, row put back as it was", async () => {
+    const closed = { ok: false, reason: "outside_window", localTime: "19:00", timezone: "America/Chicago" };
+    const open = vi.mocked(checkCampaignSendWindow).getMockImplementation()!;
+    vi.mocked(checkCampaignSendWindow).mockImplementationOnce(open).mockReturnValueOnce(closed as never);
+    const { outcome, provider, updates } = await release({});
+    expect(outcome).toMatchObject({ status: "blocked_quiet_hours", check: closed });
+    expect(provider.sendSms).not.toHaveBeenCalled();
+    expect(updates).toEqual([expect.objectContaining({ status: "pending" }), { status: "queued", metadata }]);
+  });
+
+  it("does not pace non-campaign texts", async () => {
+    const { outcome, provider } = await release({}, {}, null);
+    expect(outcome.status).toBe("sent");
+    expect(provider.sendSms).toHaveBeenCalledTimes(1);
   });
 });

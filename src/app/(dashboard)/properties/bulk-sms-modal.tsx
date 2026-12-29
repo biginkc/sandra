@@ -32,6 +32,10 @@ import {
   SMS_PACING_SECONDS,
   paceValidationMessage,
 } from "@/lib/messaging/pacing";
+import {
+  CAMPAIGN_SEND_CLOSE_HOUR,
+  CAMPAIGN_SEND_OPEN_HOUR,
+} from "@/lib/messaging/campaign-send-window";
 
 type Category = { category: string; count: number };
 
@@ -91,11 +95,11 @@ const JITTER_PCT = SMS_PACING_JITTER_PCT;
  *
  * No volume caps client-side — the schedule is one continuous paced
  * ramp; provider credits are the only cap. Messages whose release time
- * lands in recipient quiet hours are deferred by the release cron, so
- * the quiet-window count is a preview of that deferral, not a cap.
+ * lands outside the campaign send window are deferred by the release cron,
+ * so the outside-window count is a preview of that deferral, not a cap.
  *
- * DST simplification (same as the server used to make): the 9 PM–8 AM
- * PT quiet window uses a fixed -08:00 offset.
+ * DST simplification (same as the server used to make): the campaign
+ * send window (10 AM–7 PM) is previewed in PT using a fixed -08:00 offset.
  */
 export function computeDrain(args: {
   total: number;
@@ -112,8 +116,8 @@ export function computeDrain(args: {
   }
   const startMs = now.getTime();
   const lastSendMs = startMs + Math.max(0, total - 1) * paceSeconds * 1000;
-  // Count messages whose scheduled slot lands inside the 9 PM – 8 AM PT
-  // quiet window (federal TCPA cutoff) on ANY night the ramp crosses,
+  // Count messages whose scheduled slot lands outside the campaign send
+  // window (previewed in PT) on ANY night the ramp crosses,
   // not just the first one. The release cron defers those to the next
   // morning; this is a preview of that deferral. Fixed -08:00 PT offset
   // (same simplification as the rest of this file), so pure arithmetic
@@ -125,7 +129,9 @@ export function computeDrain(args: {
     const ptMs = startMs + i * paceSeconds * 1000 - PT_OFFSET_MS;
     const timeOfDayMs = ((ptMs % DAY_MS) + DAY_MS) % DAY_MS;
     const hour = timeOfDayMs / 3_600_000;
-    if (hour >= 21 || hour < 8) pastCutoffCount++;
+    if (hour >= CAMPAIGN_SEND_CLOSE_HOUR || hour < CAMPAIGN_SEND_OPEN_HOUR) {
+      pastCutoffCount++;
+    }
   }
   const lastSendLocal = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/Los_Angeles",
@@ -631,8 +637,9 @@ export function BulkSmsModal({
                 ) : null}
                 {drain.pastCutoffCount > 0 ? (
                   <p className="text-amber-700 dark:text-amber-400">
-                    {drain.pastCutoffCount.toLocaleString()} would land in
-                    the 9 PM – 8 AM quiet window — released next morning.
+                    {drain.pastCutoffCount.toLocaleString()} would land
+                    outside the 10 AM – 7 PM campaign window — released once
+                    it reopens.
                   </p>
                 ) : null}
               </div>
