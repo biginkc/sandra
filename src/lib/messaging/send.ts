@@ -18,9 +18,8 @@ import {
   CAMPAIGN_SEND_CLOSE_HOUR,
   CAMPAIGN_SEND_OPEN_HOUR,
   checkCampaignSendWindow,
-  checkQuietHours,
-  type QuietHoursCheck,
-} from "./quiet-hours";
+} from "./campaign-send-window";
+import { checkQuietHours, type QuietHoursCheck } from "./quiet-hours";
 import {
   getSenderInventoryState,
   loadCampaignDeliverySettings,

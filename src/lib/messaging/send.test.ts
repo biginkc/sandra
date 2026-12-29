@@ -35,6 +35,10 @@ vi.mock("./quiet-hours", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./quiet-hours")>()),
   checkQuietHours: vi.fn(),
 }));
+vi.mock("./campaign-send-window", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./campaign-send-window")>()),
+  checkCampaignSendWindow: vi.fn(),
+}));
 vi.mock("./status-events", () => ({
   reconcileStoredStatusEvents: vi.fn().mockResolvedValue(undefined),
 }));
@@ -56,6 +60,7 @@ import { getMessagingProvider } from "./registry";
 import { getConsentState, getConsentStateStrict } from "./consent";
 import { isSmsPhoneSuppressed } from "./opt-out-phone";
 import { checkQuietHours } from "./quiet-hours";
+import { checkCampaignSendWindow } from "./campaign-send-window";
 import { ensureConversationIdForThread } from "@/lib/messages/threading";
 
 const CONTACT_ID = "11111111-1111-1111-1111-111111111111";
@@ -149,6 +154,11 @@ beforeEach(() => {
     localTime: "10:00",
     zone: "America/Chicago",
   } as never);
+  vi.mocked(checkCampaignSendWindow).mockReturnValue({
+    ok: true,
+    localTime: "10:00",
+    zone: "America/Chicago",
+  });
   vi.mocked(ensureConversationIdForThread).mockResolvedValue("conv-1");
 });
 
@@ -2022,6 +2032,8 @@ describe("campaign texts use the 10:00–19:00 recipient-local window", () => {
   beforeEach(async () => {
     const actual = await vi.importActual<typeof import("./quiet-hours")>("./quiet-hours");
     vi.mocked(checkQuietHours).mockImplementation(actual.checkQuietHours);
+    const campaign = await vi.importActual<typeof import("./campaign-send-window")>("./campaign-send-window");
+    vi.mocked(checkCampaignSendWindow).mockImplementation(campaign.checkCampaignSendWindow);
     vi.useFakeTimers({ toFake: ["Date"] });
   });
   afterEach(() => {

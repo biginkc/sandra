@@ -35,7 +35,7 @@ import {
 import {
   CAMPAIGN_SEND_CLOSE_HOUR,
   CAMPAIGN_SEND_OPEN_HOUR,
-} from "@/lib/messaging/quiet-hours";
+} from "@/lib/messaging/campaign-send-window";
 
 type Category = { category: string; count: number };
 
