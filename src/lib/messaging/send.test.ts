@@ -75,6 +75,7 @@ function chain(result: { data: unknown; error: { message: string } | null }) {
     eq: () => builder,
     neq: () => builder,
     in: () => builder,
+    gte: () => builder,
     not: () => builder,
     order: () => builder,
     limit: () => builder,
@@ -2058,9 +2059,13 @@ describe("campaign texts use the 10:00–19:00 recipient-local window", () => {
           },
           error: null,
         },
+        ...(campaignId ? [{ data: [], error: null }, { data: [], error: null }] : []), // pace: in flight, last sent
         { data: null, error: null }, // queued → pending claim
       ],
-      campaigns: [{ data: { status: "completed" }, error: null }],
+      campaigns: [
+        { data: { status: "completed" }, error: null },
+        { data: { pace_seconds: 60 }, error: null },
+      ],
       contacts: [{ data: CONTACT_ROW, error: null }],
       properties: [{ data: { ...PROPERTY_ROW, state }, error: null }],
     });
@@ -2125,4 +2130,95 @@ describe("campaign texts use the 10:00–19:00 recipient-local window", () => {
       expect(outcome.status).toBe("sent");
     },
   );
+});
+
+describe("releaseQueuedMessage — campaign pace", () => {
+  const NOW = "2026-06-15T17:00:00.000Z";
+  const PACE_SECONDS = 120;
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(NOW));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  type PaceReads = { inFlight?: unknown[]; lastSentAt?: string };
+  const paceRows = ({ inFlight = [], lastSentAt }: PaceReads) => [
+    { data: inFlight, error: null },
+    ...(inFlight.length ? [] : [{ data: lastSentAt ? [{ sent_at: lastSentAt }] : [], error: null }]),
+  ];
+  const metadata = { sendOrigin: "manual" };
+
+  async function release(before: PaceReads, after: PaceReads = {}, campaignId: string | null = "camp-p") {
+    const provider = fakeProvider();
+    vi.mocked(getMessagingProvider).mockReturnValue(provider);
+    const body = "Hi there, Mel with BMH here. Synthetic text.";
+    const updates: unknown[] = [];
+    const supabase = fakeSupabase({
+      messages: [
+        {
+          data: {
+            id: "queued-p", status: "queued", provider: provider.providerId, org_id: PROPERTY_ROW.org_id,
+            campaign_id: campaignId, contact_id: CONTACT_ID, property_id: PROPERTY_ID, body,
+            from_address: "+18165550145", to_address: CONTACT_ROW.phone_1, scheduled_for: null, metadata,
+          },
+          error: null,
+        },
+        ...(campaignId ? paceRows(before) : []),
+        { data: { id: "queued-p", body }, error: null }, // claim
+        ...(campaignId ? paceRows(after) : []),
+        { data: { id: "queued-p" }, error: null }, // sent, or put back
+        { data: null, error: null }, // takeover hook read-back
+      ],
+      campaigns: Array.from({ length: 4 }, () => ({ data: { status: "active", pace_seconds: PACE_SECONDS }, error: null })),
+      contacts: [{ data: CONTACT_ROW, error: null }],
+      properties: [{ data: PROPERTY_ROW, error: null }],
+    });
+    const from = supabase.from;
+    supabase.from = (table: string) => {
+      const builder = from(table);
+      builder.update = (payload: unknown) => {
+        updates.push(payload);
+        return builder;
+      };
+      return builder;
+    };
+    return { outcome: await releaseQueuedMessage(supabase, "queued-p"), provider, updates };
+  }
+
+  it("holds a text until one full pace interval after the campaign's last one, without touching the row", async () => {
+    const { outcome, provider, updates } = await release({ lastSentAt: "2026-06-15T16:59:00.000Z" });
+    expect(outcome).toEqual({ status: "blocked_not_due", messageId: "queued-p", retryAt: "2026-06-15T17:01:00.000Z" });
+    expect(provider.sendSms).not.toHaveBeenCalled();
+    expect(updates).toEqual([]);
+  });
+
+  it("sends once exactly one interval has passed", async () => {
+    const { outcome, provider } = await release({ lastSentAt: "2026-06-15T16:58:00.000Z" });
+    expect(outcome.status).toBe("sent");
+    expect(provider.sendSms).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds while another text of the campaign is in flight", async () => {
+    const { outcome, provider } = await release({ inFlight: [{ id: "other" }] });
+    expect(outcome).toMatchObject({ status: "blocked_not_due", retryAt: "2026-06-15T17:02:00.000Z" });
+    expect(provider.sendSms).not.toHaveBeenCalled();
+  });
+
+  it("overlapping workers: puts the claimed row back as it was when another claim appears", async () => {
+    const { outcome, provider, updates } = await release({}, { inFlight: [{ id: "other" }] });
+    expect(outcome.status).toBe("blocked_not_due");
+    expect(provider.sendSms).not.toHaveBeenCalled();
+    expect(updates).toEqual([
+      expect.objectContaining({ status: "pending" }),
+      { status: "queued", metadata },
+    ]);
+  });
+
+  it("does not pace non-campaign texts", async () => {
+    const { outcome, provider } = await release({}, {}, null);
+    expect(outcome.status).toBe("sent");
+    expect(provider.sendSms).toHaveBeenCalledTimes(1);
+  });
 });

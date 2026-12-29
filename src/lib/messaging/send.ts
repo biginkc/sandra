@@ -19,6 +19,7 @@ import {
   CAMPAIGN_SEND_OPEN_HOUR,
   checkCampaignSendWindow,
 } from "./campaign-send-window";
+import { campaignPaceRetryAt } from "./campaign-pace";
 import { checkQuietHours, type QuietHoursCheck } from "./quiet-hours";
 import {
   getSenderInventoryState,
@@ -2028,6 +2029,28 @@ async function releaseQueuedMessageInner(
     };
   }
 
+  // Campaign pace: never release sooner than one pace interval after the
+  // campaign's previous text, however large the overdue backlog is.
+  const checkPace = async (): Promise<Extract<
+    SendSmsOutcome,
+    { status: "blocked_not_due" | "db_error" }
+  > | null> => {
+    if (!msg.campaign_id) return null;
+    const pace = await campaignPaceRetryAt(supabase, {
+      campaignId: msg.campaign_id,
+      messageId: msg.id,
+      pendingStaleMs: PROVIDER_PENDING_STALE_MS,
+    });
+    if (pace.error) {
+      return { status: "db_error", messageId: msg.id, error: `campaign pace lookup failed: ${pace.error}` };
+    }
+    return pace.retryAt
+      ? { status: "blocked_not_due", messageId: msg.id, retryAt: pace.retryAt }
+      : null;
+  };
+  const paceBlock = await checkPace();
+  if (paceBlock) return paceBlock;
+
   // Flip queued → pending atomically to prevent a concurrent tick from
   // double-sending. The `eq("status", "queued")` guard means the UPDATE
   // only applies if nobody else grabbed it first; we check rowcount
@@ -2161,6 +2184,19 @@ async function releaseQueuedMessageInner(
       messageId: msg.id,
       reason: "Campaign sends were paused before this SMS reached the provider. It was held until the campaign is resumed.",
     };
+  }
+
+  // Re-check pace now that this row is claimed: an overlapping worker may
+  // have claimed another row of the same campaign. Put this one back as it was.
+  const claimedPaceBlock = await checkPace();
+  if (claimedPaceBlock) {
+    const { error: unclaimError } = await supabase
+      .from("messages")
+      .update({ status: "queued", metadata: msg.metadata })
+      .eq("id", msg.id)
+      .eq("status", "pending");
+    if (unclaimError) return { status: "db_error", messageId: msg.id, error: unclaimError.message };
+    return claimedPaceBlock;
   }
 
   // Final automated-boundary re-check — immediately before the provider

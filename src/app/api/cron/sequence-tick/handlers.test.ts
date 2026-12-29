@@ -24,7 +24,7 @@ function resultBuilder(
   onCall?: (method: string, args: unknown[]) => void,
 ) {
   const builder: Record<string, unknown> = {};
-  for (const method of ["select", "eq", "in", "not", "lte", "or", "order", "limit", "update"]) {
+  for (const method of ["select", "eq", "neq", "in", "is", "not", "lt", "lte", "or", "order", "limit", "update"]) {
     builder[method] = (...args: unknown[]) => {
       onCall?.(method, args);
       return builder;
@@ -241,16 +241,18 @@ describe("runSequenceTick routing v2 flag-off rollback", () => {
 });
 
 describe("runSequenceTick quiet-hours deferral", () => {
-  it("only moves scheduled_for 30 minutes out: no failure, status or retry metadata change", async () => {
+  it("moves a blocked non-campaign row 30 minutes out: no failure, status or retry metadata change", async () => {
     vi.clearAllMocks();
     releaseQueuedMessage.mockReset();
-    releaseQueuedMessage.mockResolvedValue({ status: "blocked_quiet_hours", reason: "outside campaign hours" });
+    releaseQueuedMessage.mockResolvedValue({ status: "blocked_quiet_hours", reason: "quiet hours" });
     const updates: unknown[] = [];
+    const messageFilters: unknown[][] = [];
     const client = {
       from: vi.fn((table: string) =>
         table === "messages"
-          ? resultBuilder([{ id: "campaign-row", metadata: null }], null, (method, args) => {
+          ? resultBuilder([{ id: "reply-row", metadata: null }], null, (method, args) => {
               if (method === "update") updates.push(args[0]);
+              if (method === "is") messageFilters.push(args);
             })
           : resultBuilder([]),
       ),
@@ -261,8 +263,11 @@ describe("runSequenceTick quiet-hours deferral", () => {
 
     expect(summary.drainOutcomes).toEqual({ blocked_quiet_hours: 1 });
     expect(failQueuedMessage).not.toHaveBeenCalled();
-    expect(updates).toEqual([{ scheduled_for: expect.any(String) }]);
-    const deferredMs = Date.parse((updates[0] as { scheduled_for: string }).scheduled_for) - before;
+    // The shared batch holds non-campaign rows only.
+    expect(messageFilters).toEqual([["campaign_id", null]]);
+    const [deferred] = updates;
+    expect(Object.keys(deferred as object)).toEqual(["scheduled_for"]);
+    const deferredMs = Date.parse((deferred as { scheduled_for: string }).scheduled_for) - before;
     expect(deferredMs).toBeGreaterThanOrEqual(30 * 60_000);
     expect(deferredMs).toBeLessThan(31 * 60_000);
   });
