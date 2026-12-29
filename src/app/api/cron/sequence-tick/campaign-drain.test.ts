@@ -25,7 +25,7 @@ const TICK_MS = 5 * 60_000;
 const iso = (ms: number) => new Date(ms).toISOString();
 
 /** In-memory tables behind the queries one tick makes. */
-function store(campaigns: Record<string, number>, messages: Message[]) {
+function store(campaigns: Record<string, number>, messages: Message[], paused = new Set<string>()) {
   const from = (table: string) => {
     const tests: Array<(row: Row) => boolean> = [];
     let update: Row | null = null;
@@ -34,11 +34,12 @@ function store(campaigns: Record<string, number>, messages: Message[]) {
     let max = Infinity;
     let excludedStates: string[] = [];
     let dueBefore = "";
+    let skipPaused = false;
     const run = () => {
       if (table === "campaigns") {
         const rows = Object.entries(campaigns).map(([id, pace_seconds]) => ({ id, pace_seconds }));
         if (!dueBefore) return rows.filter((row) => tests.every((test) => test(row)));
-        return rows.flatMap((row) => {
+        return rows.filter((row) => !(skipPaused && paused.has(row.id))).flatMap((row) => {
           const head = messages
             .filter((m) => m.campaign_id === row.id && m.status === "queued" && m.scheduled_for <= dueBefore && !excludedStates.includes(m.state))
             .sort((a, b) => (a.scheduled_for < b.scheduled_for ? -1 : 1))[0];
@@ -62,7 +63,13 @@ function store(campaigns: Record<string, number>, messages: Message[]) {
       select: () => builder,
       or: () => builder,
       eq: (key: string, value: unknown) => (key === "channel" || key === "direction" ? builder : where(key, (v) => v === value)),
-      neq: (key: string, value: unknown) => where(key, (v) => v !== value),
+      neq: (key: string, value: unknown) => {
+        if (table === "campaigns" && key === "status" && value === "paused") {
+          skipPaused = true;
+          return builder;
+        }
+        return where(key, (v) => v !== value);
+      },
       is: (key: string) => where(key, (v) => v === null),
       in: (key: string, values: unknown[]) => where(key, (v) => values.includes(v)),
       lt: (key: string, value: string) => where(key, (v) => String(v) < value),
@@ -275,5 +282,147 @@ describe("campaign drain", () => {
     await runSequenceTick(store({ camp: 60 }, messages), { sleep: advance });
     expect(messages.map((m) => m.scheduled_for)).toEqual([iso(night), old]);
     expect(send.releaseQueuedMessage).not.toHaveBeenCalled();
+  });
+
+  describe("a text that cannot send never holds up the rest", () => {
+    /** `blocked` rows get that outcome and stay queued, the worst case; others send. */
+    function useBlocked(messages: Message[], client: never, blocked: Record<string, Row>) {
+      useRows(messages, client);
+      const deliver = send.releaseQueuedMessage.getMockImplementation()!;
+      send.releaseQueuedMessage.mockImplementation(async (c: never, id: string) => blocked[id] ?? deliver(c, id));
+      send.failQueuedMessage.mockImplementation(async (_c: never, id: string) => {
+        const row = messages.find((m) => m.id === id)!;
+        if (row.status === "queued") row.status = "failed";
+      });
+    }
+    const attemptsOn = (id: string) => send.releaseQueuedMessage.mock.calls.filter((call) => call[1] === id).length;
+    const three = () => [0, 1, 2].map((i) => queued(`m-${i}`, { scheduled_for: iso(CENTRAL_OPEN - 10_000 + i) }));
+
+    it.each([
+      ["landline", { status: "blocked_landline", reason: "landline" }],
+      ["suppressed co-owner", { status: "blocked_automated_suppressed", messageId: "m-0", reason: "dnc", source: "outreach_dispo" }],
+      ["opted out", { status: "blocked_no_consent", reason: "opted out", consentState: "opted_out" }],
+      ["dead lead", { status: "blocked_terminal_dispo", reason: "dead", source: "outreach_dispo" }],
+    ])("%s first in line: failed once, the next texts still go out at pace", async (_name, outcome) => {
+      const messages = three();
+      const client = store({ camp: 60 }, messages);
+      useBlocked(messages, client, { "m-0": outcome });
+      vi.setSystemTime(CENTRAL_OPEN);
+
+      await runSequenceTick(client, { sleep: advance });
+
+      expect(messages[0].status).toBe("failed");
+      expect(attemptsOn("m-0")).toBe(1);
+      expect(sends.map((s) => s.id)).toEqual(["m-1", "m-2"]);
+      expectPaced("camp", 60);
+    });
+
+    it("a landline whose fail write is lost still steps aside", async () => {
+      const messages = three();
+      const client = store({ camp: 60 }, messages);
+      useBlocked(messages, client, { "m-0": { status: "blocked_landline", reason: "landline" } });
+      send.failQueuedMessage.mockResolvedValue(undefined);
+      vi.setSystemTime(CENTRAL_OPEN);
+      await runSequenceTick(client, { sleep: advance });
+      expect(attemptsOn("m-0")).toBe(1);
+      expect(sends.map((s) => s.id)).toEqual(["m-1", "m-2"]);
+    });
+
+    it.each([
+      "blocked_quiet_hours", "blocked_fresh_state_unavailable", "blocked_before_provider", "blocked_no_approved_sender",
+      "blocked_no_phone", "blocked_sequence_authorization", "provider_deferred", "provider_failed", "provider_unknown",
+      "contact_not_found", "property_not_found", "queued", "paused", "skipped_duplicate_destination", "db_error",
+    ])("%s with the row left queued: tried once, moved 30 minutes back, next text goes out", async (status) => {
+      const messages = three();
+      const client = store({ camp: 60 }, messages);
+      useBlocked(messages, client, { "m-0": { status, messageId: "m-0", reason: "synthetic", error: "synthetic" } });
+      vi.setSystemTime(CENTRAL_OPEN);
+      await runSequenceTick(client, { sleep: advance });
+      expect(attemptsOn("m-0")).toBe(1);
+      expect(messages[0]).toMatchObject({ status: "queued", scheduled_for: iso(CENTRAL_OPEN + 1_800_000) });
+      expect(sends.map((s) => s.id)).toEqual(["m-1", "m-2"]);
+    });
+
+    it("keeps a retry time the release already set", async () => {
+      const messages = three();
+      const client = store({ camp: 60 }, messages);
+      useRows(messages, client);
+      const deliver = send.releaseQueuedMessage.getMockImplementation()!;
+      const retryAt = iso(CENTRAL_OPEN + 600_000);
+      send.releaseQueuedMessage.mockImplementation(async (c: never, id: string) => {
+        if (id !== "m-0") return deliver(c, id);
+        messages[0].scheduled_for = retryAt;
+        return { status: "provider_deferred", messageId: id, error: "synthetic", attempt: 1, retryAt };
+      });
+      vi.setSystemTime(CENTRAL_OPEN);
+      await runSequenceTick(client, { sleep: advance });
+      expect(messages[0].scheduled_for).toBe(retryAt);
+      expect(sends.map((s) => s.id)).toEqual(["m-1", "m-2"]);
+    });
+
+    const twoCampaigns = () => ["held", "live"].flatMap((campaign_id) =>
+      Array.from({ length: 300 }, (_, i) => queued(`${campaign_id}-${i}`, { campaign_id, scheduled_for: iso(CENTRAL_OPEN - 3_600_000 + i) })));
+
+    it("a paused campaign costs nothing, keeps its rows as they were, and the active one keeps its pace", async () => {
+      const messages = twoCampaigns();
+      const before = structuredClone(messages.filter((m) => m.campaign_id === "held"));
+      const paused = new Set(["held"]);
+      const client = store({ held: 30, live: 30 }, messages, paused);
+      useRows(messages, client);
+      vi.setSystemTime(CENTRAL_OPEN);
+
+      const summary = await runSequenceTick(client, { sleep: advance });
+
+      expect(sends.length).toBeGreaterThanOrEqual(7);
+      expect(sends.every((s) => s.campaign === "live")).toBe(true);
+      expect(summary.dueMessagesSelected).toBe(sends.length);
+      expectPaced("live", 30);
+      expect(messages.filter((m) => m.campaign_id === "held")).toEqual(before);
+
+      // Un-paused with every row overdue: still one text per interval.
+      paused.clear();
+      await runCron(client, CENTRAL_OPEN + TICK_MS, CENTRAL_OPEN + 3 * TICK_MS);
+      expect(expectPaced("held", 30).length).toBeGreaterThanOrEqual(14);
+    });
+
+    it("a campaign paused mid-tick is tried once, then left for the tick", async () => {
+      const messages = twoCampaigns();
+      const client = store({ held: 30, live: 30 }, messages);
+      useBlocked(messages, client, Object.fromEntries(
+        messages.filter((m) => m.campaign_id === "held").map((m) => [m.id, { status: "blocked_campaign_paused", reason: "paused" }])));
+      vi.setSystemTime(CENTRAL_OPEN);
+
+      const summary = await runSequenceTick(client, { sleep: advance });
+
+      expect(summary.drainOutcomes.blocked_campaign_paused).toBe(1);
+      expect(messages[0].scheduled_for).toBe(iso(CENTRAL_OPEN - 3_600_000));
+      expect(sends.length).toBeGreaterThanOrEqual(7);
+      expectPaced("live", 30);
+    });
+
+    it.each([
+      ["unknown state", { status: "blocked_quiet_hours", reason: "unknown state" }],
+      ["landline", { status: "blocked_landline", reason: "landline" }],
+      ["paused", { status: "blocked_campaign_paused", reason: "paused" }],
+      ["stale retry time", { status: "blocked_not_due", messageId: "x", retryAt: iso(CENTRAL_OPEN - 1000) }],
+      ["unreadable retry time", { status: "blocked_not_due", messageId: "x", retryAt: "" }],
+    ])("every row blocked (%s): the tick waits between tries and ends in time", async (name, outcome) => {
+      const messages = twoCampaigns();
+      const client = store({ held: 30, live: 30 }, messages);
+      useBlocked(messages, client, Object.fromEntries(messages.map((m) => [m.id, outcome])));
+      vi.setSystemTime(CENTRAL_OPEN);
+      const waits: number[] = [];
+
+      const summary = await runSequenceTick(client, {
+        drainLimit: 10_000,
+        sleep: async (ms) => { waits.push(ms); await advance(ms); },
+      });
+
+      expect(sends).toEqual([]);
+      expect(waits.every((ms) => ms >= 1_000)).toBe(true);
+      expect(summary.dueMessagesSelected).toBeLessThanOrEqual(2 * (waits.length + 1));
+      expect(summary.dueMessagesSelected).toBeLessThanOrEqual(name.includes("retry time") ? 480 : 16);
+      expect(Date.now() - CENTRAL_OPEN).toBeLessThanOrEqual(240_000);
+    });
   });
 });

@@ -724,6 +724,61 @@ describe("runSequenceTick — queue drain (integration)", () => {
     expect(Date.parse(waiting!.scheduled_for!)).toBe(start.getTime() - 600 * 60_000);
   });
 
+  it("landline and suppressed rows fail and step aside; a paused campaign is skipped untouched", async () => {
+    vi.useRealTimers();
+    // 10:30am Central; ahead of the real clock that stamps sent_at.
+    const start = new Date(Date.UTC(new Date().getUTCFullYear() + 1, 5, 15, 15, 30));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+
+    const orgId = await getOrgId();
+    const addCampaign = async (name: string, status: string) => {
+      const { data, error } = await supabase
+        .from("campaigns")
+        .insert({ org_id: orgId, name, channel: "sms", status, pace_seconds: 50 })
+        .select("id")
+        .single();
+      if (!data) throw new Error(`campaign seed failed: ${error?.message}`);
+      return data.id;
+    };
+    const seed = async (phone: string, campaignId: string, overdueMinutes: number) => {
+      const lead = await seedLead({ phone });
+      const id = await seedQueuedMessage({
+        ...lead,
+        toPhone: phone,
+        scheduledFor: new Date(start.getTime() - overdueMinutes * 60_000),
+        metadata: { sendOrigin: "automated" },
+      });
+      const { error } = await supabase.from("messages").update({ campaign_id: campaignId }).eq("id", id);
+      if (error) throw new Error(error.message);
+      return { ...lead, id };
+    };
+    const live = await addCampaign("Live", "completed");
+    const held = await addCampaign("Held", "paused");
+    const landline = await seed("+18165550350", live, 500);
+    await supabase.from("contacts").update({ phone_1_type: "landline" }).eq("id", landline.contactId);
+    const suppressed = await seed("+18165550351", live, 499);
+    await supabase.from("properties").update({ outreach_dispo: "nurture" }).eq("id", suppressed.propertyId);
+    for (let i = 2; i < 8; i += 1) await seed(`+1816555035${i}`, live, 498 - i);
+    for (let i = 0; i < 5; i += 1) await seed(`+1816555036${i}`, held, 600 - i);
+    const heldRows = async () =>
+      (await supabase.from("messages").select("id, status, scheduled_for, metadata").eq("campaign_id", held).order("id")).data;
+    const before = await heldRows();
+
+    const summary = await runSequenceTick(supabase, {
+      sleep: async (ms) => { vi.setSystemTime(Date.now() + ms); },
+    });
+
+    // Slots at 0, 50, 100, 150 and 200 seconds: two blocked, three sent.
+    expect(getMockMessageLog().map((m) => m.to)).toEqual(["+18165550352", "+18165550353", "+18165550354"]);
+    expect(summary.dueMessagesSelected).toBe(5);
+    expect(summary.drainOutcomes).toMatchObject({ blocked_landline: 1, blocked_automated_suppressed: 1, sent: 3 });
+    const { data: blocked } = await supabase.from("messages").select("status").in("id", [landline.id, suppressed.id]);
+    expect(blocked!.map((row) => row.status)).toEqual(["failed", "failed"]);
+    expect(before).toHaveLength(5);
+    expect(await heldRows()).toEqual(before);
+  });
+
   it("pace guard holds a campaign row right after the campaign's last send, and across overlapping releases", async () => {
     vi.useRealTimers();
     vi.stubEnv("E2E_QUIET_HOURS_NOW", "2026-06-15T17:00:00Z");

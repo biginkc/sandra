@@ -15,6 +15,8 @@ import type { Database } from "@/lib/supabase/types";
 const LEAD_OVERDUE_REFRESH_MS = 25 * 60_000;
 /** Ids travel in the request URL, so keep the batch small. */
 const LEAD_REFRESH_LIMIT = 100;
+/** Shortest wait after "not yet", in case the given retry time has passed. */
+const MIN_RETRY_MS = 1_000;
 
 type Supabase = SupabaseClient<Database>;
 type CampaignHead = { campaignId: string; messageId: string; paceMs: number };
@@ -30,13 +32,15 @@ function closedStates(now: Date): string[] {
  * The oldest due text of every campaign that has one in an open time zone.
  * Texts in closed zones are skipped, not moved, so one zone never holds up
  * another. States we cannot place still come through; the release check
- * blocks those.
+ * blocks those. Paused campaigns are left out and their rows left alone:
+ * resume_campaign_queue gives every row a new time, spaced at the pace.
  */
 async function fetchCampaignHeads(supabase: Supabase): Promise<CampaignHead[]> {
   const now = new Date();
   let query = supabase
     .from("campaigns")
     .select("id, pace_seconds, messages!inner(id, properties!inner(state))")
+    .neq("status", "paused")
     .eq("messages.channel", "sms")
     .eq("messages.direction", "outbound")
     .eq("messages.status", "queued")
@@ -93,6 +97,11 @@ async function refreshWaitingLeadTexts(supabase: Supabase): Promise<void> {
  * for the next slot. A backlog (overnight, an outage, a provider pause) is
  * worked off at the campaign's pace, never faster. `releaseQueuedMessage`
  * enforces the same pace across ticks and overlapping workers.
+ *
+ * Two rules keep one bad row or campaign from holding up the rest:
+ * - every attempt uses up its campaign's slot, sent or not, so each pass over
+ *   the campaigns ends in a wait and the loop cannot spin;
+ * - a text that did not go out never stays first in line (see `stepAside`).
  */
 export async function drainCampaignMessages(
   supabase: Supabase,
@@ -113,12 +122,22 @@ export async function drainCampaignMessages(
     reportError(error, { tags: { surface: "cron_sequence_tick_campaign_refresh" } });
   }
 
-  const defer = (messageId: string) =>
-    supabase
+  /** Move a row that is still queued and still due behind the campaign's other rows. */
+  const stepAside = async (messageId: string) => {
+    const now = Date.now();
+    const { error } = await supabase
       .from("messages")
-      .update({ scheduled_for: new Date(Date.now() + opts.deferMs).toISOString() })
+      .update({ scheduled_for: new Date(now + opts.deferMs).toISOString() })
       .eq("id", messageId)
-      .eq("status", "queued");
+      .eq("status", "queued")
+      .lte("scheduled_for", new Date(now).toISOString());
+    if (error) {
+      reportError(new Error(`defer campaign message failed: ${error.message}`), {
+        tags: { surface: "cron_sequence_tick_campaign_defer" },
+        extra: { messageId },
+      });
+    }
+  };
 
   while (attempts < opts.limit && opts.remainingMs() > 0) {
     const heads = await fetchCampaignHeads(supabase);
@@ -146,39 +165,67 @@ export async function drainCampaignMessages(
       }
       outcomes[outcome.status] = (outcomes[outcome.status] ?? 0) + 1;
 
+      nextSlotMs.set(head.campaignId, Date.now() + head.paceMs);
+
       switch (outcome.status) {
         case "blocked_provider_off":
           return { attempts, outcomes };
+        case "sent":
+          break;
         case "blocked_not_due":
-          nextSlotMs.set(head.campaignId, Date.parse(outcome.retryAt));
+          // Another send holds the slot; keep this row first in line.
+          nextSlotMs.set(
+            head.campaignId,
+            Math.max(Date.parse(outcome.retryAt) || 0, Date.now() + MIN_RETRY_MS),
+          );
           break;
-        // Nothing was sent, so the campaign's next text may take this slot.
-        case "blocked_quiet_hours":
-          await defer(head.messageId);
+        case "blocked_campaign_paused":
+          // Paused after we picked the row: done with this campaign this tick.
+          nextSlotMs.set(head.campaignId, Infinity);
           break;
+        // Can never send. The release usually failed the row already; this
+        // covers the cases where it did not.
         case "blocked_no_consent":
         case "blocked_terminal_dispo":
+        case "blocked_landline":
+        case "blocked_automated_suppressed":
           await failQueuedMessage(
             supabase,
             head.messageId,
             `${outcome.reason} (failed by sequence-tick drain).`,
           );
+          await stepAside(head.messageId);
           break;
-        case "blocked_landline":
-        case "blocked_automated_suppressed":
-        case "blocked_campaign_paused":
+        case "db_error":
+          reportError(new Error(outcome.error), {
+            tags: { surface: "cron_sequence_tick_drain_release" },
+            extra: { messageId: head.messageId, outcomeStatus: outcome.status },
+          });
+          await stepAside(head.messageId);
           break;
-        default:
-          // Sent, or the provider may have been reached: use up the slot. An
-          // errored row that is still queued steps aside for the next one.
-          nextSlotMs.set(head.campaignId, Date.now() + head.paceMs);
-          if (outcome.status === "db_error") {
-            reportError(new Error(outcome.error), {
-              tags: { surface: "cron_sequence_tick_drain_release" },
-              extra: { messageId: head.messageId, outcomeStatus: outcome.status },
-            });
-            await defer(head.messageId);
-          }
+        // The release has normally failed the row or set its retry time, and
+        // stepAside leaves such rows alone. Anything else waits deferMs.
+        case "blocked_quiet_hours":
+        case "blocked_fresh_state_unavailable":
+        case "blocked_before_provider":
+        case "blocked_no_approved_sender":
+        case "blocked_no_phone":
+        case "blocked_sequence_authorization":
+        case "provider_deferred":
+        case "provider_failed":
+        case "provider_unknown":
+        case "contact_not_found":
+        case "property_not_found":
+        case "queued":
+        case "paused":
+        case "skipped_duplicate_destination":
+          await stepAside(head.messageId);
+          break;
+        default: {
+          // A new outcome must be placed above; this line stops the build.
+          const unhandled: never = outcome;
+          throw new Error(`unhandled campaign release outcome: ${JSON.stringify(unhandled)}`);
+        }
       }
     }
   }
