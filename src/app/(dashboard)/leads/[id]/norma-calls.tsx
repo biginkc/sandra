@@ -125,7 +125,8 @@ export function NormaCallCard({
     >
       <div className="flex flex-wrap items-center gap-2">
         <p className="font-semibold">{normaCallLine(call)}</p>
-        {call.transferred ? (
+        {/* The line already says it when the transfer is the result. */}
+        {call.transferred && call.result !== "transferred" ? (
           <Badge variant="secondary">{NORMA_CALL_TRANSFERRED_MARKER}</Badge>
         ) : null}
         <time className="text-muted-foreground text-xs" dateTime={call.at}>

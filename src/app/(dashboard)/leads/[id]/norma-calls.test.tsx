@@ -84,6 +84,17 @@ describe("<NormaCallCard />", () => {
     expect(screen.getByText("Transferred to you")).toBeInTheDocument();
   });
 
+  it("does not repeat the transfer when the line already says it", () => {
+    render(
+      <NormaCallCard
+        call={call("a", { result: "transferred", transferred: true })}
+        recordingOrigin={null}
+      />,
+    );
+    expect(screen.getByText("Norma called — transferred to you")).toBeInTheDocument();
+    expect(screen.queryByText("Transferred to you")).not.toBeInTheDocument();
+  });
+
   it("opens the recording in Switchboard in a new tab", () => {
     render(
       <NormaCallCard
