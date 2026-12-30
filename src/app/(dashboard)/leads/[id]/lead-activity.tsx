@@ -36,6 +36,8 @@ import {
   type LeadEvent,
   useLeadEvents,
 } from "./lead-events";
+import { NormaCallCard, NormaCallsFooter, useNormaCalls } from "./norma-calls";
+import type { NormaCall, NormaCallsResult } from "@/lib/norma/switchboard-calls";
 import type { NormaRequestView } from "@/lib/norma/view";
 
 import {
@@ -63,6 +65,7 @@ export type LeadActivityEvent =
       row: CallActivityRollupRow;
       acquisitionDetails?: AcquisitionHistoryFact[];
     }
+  | { source: "norma_call"; id: string; timestamp: string; row: NormaCall }
   | {
       source: "event";
       id: string;
@@ -94,6 +97,9 @@ type Props = {
   eventError: string | null;
   /** Norma call requests for this lead (callback preference and call detail). */
   normaRequests?: NormaRequestView[];
+  /** Norma's calls, read live from Switchboard. */
+  initialNormaCalls?: NormaCallsResult;
+  normaRecordingOrigin?: string | null;
   authorEmails: Record<string, string>;
   currentUserId: string | null;
   currentUserEmail: string | null;
@@ -217,6 +223,11 @@ export function LeadActivityTimeline(props: Props) {
     propertyId,
     props.initialAcquisitionHistory,
   );
+  const { calls: normaCalls, ...normaFooter } = useNormaCalls(
+    propertyId,
+    props.initialNormaCalls,
+  );
+  const normaHasMore = normaFooter.next !== null;
   const voicemailDrops = props.initialVoicemailDrops ?? EMPTY_VOICEMAIL_DROPS;
   const activity = useMemo(
     () =>
@@ -229,9 +240,13 @@ export function LeadActivityTimeline(props: Props) {
         acquisition.page.rows,
         acquisition.page.hasMore,
         voicemailDrops,
+        normaCalls,
+        normaHasMore,
       ),
     [
       voicemailDrops,
+      normaCalls,
+      normaHasMore,
       calls,
       errors,
       leadEvents,
@@ -254,7 +269,7 @@ export function LeadActivityTimeline(props: Props) {
       acquisition.retry();
       return;
     }
-    if (source === "voicemail") return;
+    if (source === "voicemail" || source === "norma_call") return;
     setRetrying(source);
     const supabase = createClient();
     try {
@@ -452,6 +467,20 @@ export function LeadActivityTimeline(props: Props) {
                 </Fragment>
               );
             }
+            if (event.source === "norma_call") {
+              return (
+                <Fragment key={`norma_call:${event.id}`}>
+                  {boundary}
+                  <div className={`relative pb-4 pl-12${muted}`}>
+                    <TimelineDot source="norma_call" />
+                    <NormaCallCard
+                      call={event.row}
+                      recordingOrigin={props.normaRecordingOrigin ?? null}
+                    />
+                  </div>
+                </Fragment>
+              );
+            }
             if (event.source === "event") {
               return (
                 <Fragment key={`event:${event.id}`}>
@@ -510,6 +539,7 @@ export function LeadActivityTimeline(props: Props) {
           Load older outreach and offers
         </Button>
       )}
+      <NormaCallsFooter {...normaFooter} />
     </div>
   );
 }
@@ -521,8 +551,17 @@ export function normalizeLeadActivityEvents(
   leadEvents: LeadEvent[],
   acquisition: AcquisitionHistoryFact[] = [],
   voicemailDrops: VoicemailDropTimelineRow[] = [],
+  normaCalls: NormaCall[] = [],
 ): LeadActivityEvent[] {
   const deduplicated = new Map<string, LeadActivityEvent>();
+  for (const call of normaCalls) {
+    deduplicated.set(`norma_call:${call.id}`, {
+      source: "norma_call",
+      id: call.id,
+      timestamp: call.at,
+      row: call,
+    });
+  }
   for (const drop of voicemailDrops) {
     deduplicated.set(`voicemail:${drop.id}`, {
       source: "voicemail",
@@ -602,12 +641,13 @@ export function normalizeLeadActivityEvents(
     });
   }
   const sourceOrder: Record<SourceName, number> = {
-    acquisition: 4,
     message: 0,
     note: 1,
     call: 2,
-    event: 3,
-    voicemail: 5,
+    norma_call: 3,
+    event: 4,
+    acquisition: 5,
+    voicemail: 6,
   };
   return [...deduplicated.values()].sort(
     (a, b) =>
@@ -640,6 +680,8 @@ export function buildLeadActivitySnapshot(
   acquisition: AcquisitionHistoryFact[] = [],
   acquisitionHasMore = false,
   voicemailDrops: VoicemailDropTimelineRow[] = [],
+  normaCalls: NormaCall[] = [],
+  normaHasMore = false,
 ) {
   const sourceOrder: SourceName[] = [
     "message",
@@ -651,6 +693,9 @@ export function buildLeadActivitySnapshot(
   const boundedCutoffs = [
     acquisitionHasMore
       ? acquisition.map((f) => f.at).sort(compareActivityTimestamps)[0]
+      : null,
+    normaHasMore
+      ? normaCalls.map((c) => c.at).sort(compareActivityTimestamps)[0]
       : null,
     messages.length >= 200 ? messages[0]?.created_at : null,
     notes.length >= 200 ? notes[0]?.created_at : null,
@@ -681,6 +726,7 @@ export function buildLeadActivitySnapshot(
     leadEvents,
     acquisition,
     voicemailDrops,
+    normaCalls,
   );
   return {
     events,

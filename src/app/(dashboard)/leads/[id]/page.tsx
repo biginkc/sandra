@@ -104,6 +104,12 @@ import { LeadMediaHero } from "./lead-media-hero";
 import { LeadMediaImageSlot } from "./lead-media-image-slot";
 import {loadLeadAcquisitionHistory} from "./acquisition-history-actions";
 import { LeadActivityTimeline } from "./lead-activity";
+import { LockedNormaCalls } from "./norma-calls";
+import {
+  fetchNormaCalls,
+  normaRecordingOrigin,
+  type NormaCallsResult,
+} from "@/lib/norma/switchboard-calls";
 import {
   VOICEMAIL_DROP_TIMELINE_COLUMNS,
   visibleVoicemailDrops,
@@ -226,6 +232,9 @@ export default async function LeadDetailPage({
   }
 
   const lead = data as DetailedLead;
+  // Switchboard trusts Sandra's token, not the viewer, so this must stay below
+  // the RLS-scoped lookup above. It never rejects.
+  const normaCallsPromise = fetchNormaCalls(lead.id);
   // True when the shown homeowner is a fallback (no stored homeowner_contact_id): numbers cannot be changed then.
   let homeownerIsFallback = false;
   if (!lead.homeowner) {
@@ -260,14 +269,16 @@ export default async function LeadDetailPage({
   const requestNowMs = Date.now();
   if (lead.is_dnc_locked) {
     const lockedMode = lead.status === "prospect" ? "prospect" : "lead";
-    const [{ prevId, nextId }, dncRetryNeeded] = await Promise.all([
+    const [{ prevId, nextId }, dncRetryNeeded, normaCalls] = await Promise.all([
       getPropertyNeighbors(id, lockedMode),
       loadDncRetryNeeded(supabase, lead),
+      normaCallsPromise,
     ]);
     return (
       <LockedDncPropertyDetail
         lead={lead}
         dncRetryNeeded={dncRetryNeeded}
+        normaCalls={normaCalls}
         prevId={prevId}
         nextId={nextId}
         mode={lockedMode}
@@ -759,6 +770,7 @@ export default async function LeadDetailPage({
   const inlinePhoneSuppressionResult = await inlineSmsPhoneSuppressionPromise;
   const [composerSender, inlineReplySender] = await automaticSendersPromise;
   const initialVoicemailDrops = await voicemailDropsPromise;
+  const initialNormaCalls = await normaCallsPromise;
   // loadIntegrationPrefs supplies the persisted timezone when available and
   // keeps the historical Chicago fallback for unset or invalid preferences.
   const viewerTimezone = viewerPrefs?.timezone ?? "America/Chicago";
@@ -1212,6 +1224,8 @@ export default async function LeadDetailPage({
               callError={callRollupError?.message ?? null}
               eventError={leadEventsError?.message ?? null}
               normaRequests={normaRequests}
+              initialNormaCalls={initialNormaCalls}
+              normaRecordingOrigin={normaRecordingOrigin()}
               authorEmails={authorEmails}
               currentUserId={sessionUser?.id ?? null}
               currentUserEmail={sessionUser?.email ?? null}
@@ -1692,6 +1706,7 @@ async function loadDncRetryNeeded(
 function LockedDncPropertyDetail({
   lead,
   dncRetryNeeded,
+  normaCalls,
   prevId,
   nextId,
   mode,
@@ -1699,6 +1714,7 @@ function LockedDncPropertyDetail({
 }: {
   lead: DetailedLead;
   dncRetryNeeded: boolean;
+  normaCalls: NormaCallsResult;
   prevId: string | null;
   nextId: string | null;
   mode: "prospect" | "lead";
@@ -1856,6 +1872,13 @@ function LockedDncPropertyDetail({
           <Row label="FIPS" value={lead.fips_code} mono />
         </Section>
       </div>
+
+      <LockedNormaCalls
+        key={lead.id}
+        propertyId={lead.id}
+        initial={normaCalls}
+        recordingOrigin={normaRecordingOrigin()}
+      />
     </Page>
   );
 }

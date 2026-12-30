@@ -4,6 +4,7 @@ import type { CallActivityRollupRow } from "./lead-call-summary";
 import type { Message } from "./messages-thread";
 import type { Note } from "./notes-feed";
 import type { LeadEvent } from "./lead-events";
+import type { NormaCall } from "@/lib/norma/switchboard-calls";
 import {
   buildLeadActivitySnapshot,
   normalizeLeadActivityEvents,
@@ -362,5 +363,61 @@ describe("canonical acquisition history projection", () => {
       buildLeadActivitySnapshot([], [], [], [], {}, [projectedOffer], false)
         .trustFloor,
     ).toBeNull();
+  });
+});
+
+describe("Norma calls from Switchboard", () => {
+  const normaCall = (id: string, at: string): NormaCall => ({
+    id,
+    at,
+    status: "ended",
+    result: "voicemail",
+    transferred: false,
+    can_try_recording: false,
+  });
+
+  it("sorts by call time, and right after a Sandra call on a tie", () => {
+    const at = message.created_at;
+    const events = normalizeLeadActivityEvents(
+      [message],
+      [{ ...note, created_at: at }],
+      [{ ...call, started_at: at }],
+      [{ ...leadEvent, created_at: at }],
+      [{ ...projectedOffer, at }],
+      [],
+      [normaCall("tied", at), normaCall("newest", "2026-08-24T00:00:00.000Z")],
+    );
+    expect(events.map((event) => event.source)).toEqual([
+      "norma_call",
+      "message",
+      "note",
+      "call",
+      "norma_call",
+      "event",
+      "acquisition",
+    ]);
+  });
+
+  it("deduplicates by id without swallowing another source's row with the same id", () => {
+    const row = normaCall(call.id, "2026-08-23T07:00:00.000Z");
+    expect(
+      normalizeLeadActivityEvents([], [], [call], [], [], [], [row, row]).map(
+        (event) => event.source,
+      ),
+    ).toEqual(["call", "norma_call"]);
+  });
+
+  it("marks older rows as possibly incomplete only while more pages remain", () => {
+    const calls = [
+      normaCall("new", "2026-08-23T10:30:00.000Z"),
+      normaCall("old", "2026-08-23T09:45:00.000Z"),
+    ];
+    const snapshot = (hasMore: boolean) =>
+      buildLeadActivitySnapshot([message], [note], [], [], {}, [], false, [], calls, hasMore);
+    expect(snapshot(true)).toMatchObject({
+      trustFloor: "2026-08-23T09:45:00.000Z",
+      trustBoundaryIndex: 3,
+    });
+    expect(snapshot(false).trustFloor).toBeNull();
   });
 });
