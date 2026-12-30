@@ -42,6 +42,17 @@ export type NormaCallsResult =
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
+const HEADER_SAFE_TOKEN = /^[\x21-\x7e]+$/;
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** A failure whose reason is a fixed word, safe to log. */
+class ReadFailure extends Error {
+  constructor(readonly reason: string) {
+    super(reason);
+    this.name = "ReadFailure";
+  }
+}
+
 function readConfig(): { url: string; token: string } | null {
   const url = process.env.SWITCHBOARD_NORMA_CALLS_URL?.trim();
   const token = process.env.SWITCHBOARD_NORMA_CALLS_TOKEN?.trim();
@@ -56,7 +67,12 @@ export async function fetchNormaCalls(
   const config = readConfig();
   if (!config) return { state: "off" };
   try {
+    // A token with a line break or odd character makes fetch throw an error
+    // that quotes the whole header, so it is refused before any request.
+    if (!HEADER_SAFE_TOKEN.test(config.token)) throw new ReadFailure("token_not_header_safe");
     const url = new URL(config.url);
+    if (url.protocol !== "https:" && !LOCAL_HOSTS.has(url.hostname))
+      throw new ReadFailure("url_not_https");
     url.searchParams.set("property", propertyId);
     if (cursor) url.searchParams.set("before", cursor);
     const response = await fetch(url, {
@@ -65,11 +81,18 @@ export async function fetchNormaCalls(
       redirect: "error",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-    if (!response.ok) throw new Error(`Switchboard answered ${response.status}`);
+    if (!response.ok) throw new ReadFailure(`http_${response.status}`);
     return { state: "ok", ...parseBody(await response.json()) };
   } catch (error) {
+    // Fixed reasons only, never error.message: a runtime error can quote the
+    // request, token included.
     console.error("[norma] Switchboard calls read failed", {
-      message: error instanceof Error ? error.message : String(error),
+      reason:
+        error instanceof ReadFailure
+          ? error.reason
+          : error instanceof Error
+            ? error.name
+            : "unknown",
     });
     return { state: "error" };
   }
@@ -113,7 +136,7 @@ function parseCall(value: unknown): NormaCall {
 }
 
 function malformed(field: string): Error {
-  return new Error(`Switchboard sent an unexpected ${field}`);
+  return new ReadFailure(`unexpected_${field}`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

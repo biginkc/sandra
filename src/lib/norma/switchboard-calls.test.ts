@@ -75,6 +75,7 @@ describe("fetchNormaCalls", () => {
     fetchMock.mockImplementation(async (_url, init: RequestInit) => init.signal?.throwIfAborted());
     expect(await fetchNormaCalls(PROPERTY)).toEqual({ state: "error" });
     expect(timeout).toHaveBeenCalledWith(2_000);
+    expect(fetchMock.mock.calls[0][1].signal).toBe(timeout.mock.results[0].value);
   });
 
   it.each([401, 400, 500, 503])("reports an error on HTTP %i", async (status) => {
@@ -86,6 +87,35 @@ describe("fetchNormaCalls", () => {
     fetchMock.mockRejectedValue(new TypeError("fetch failed"));
     expect(await fetchNormaCalls(PROPERTY)).toEqual({ state: "error" });
     expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain("test-token");
+  });
+
+  it("never logs a token that fetch would refuse as a header", async () => {
+    vi.stubEnv("SWITCHBOARD_NORMA_CALLS_TOKEN", "test\ntoken-secret");
+    // Builds real headers, so a bad value throws the way fetch does.
+    fetchMock.mockImplementation(async (_url, init: RequestInit) => {
+      new Headers(init.headers);
+      return new Response(JSON.stringify({ calls: [], next: null }));
+    });
+    expect(await fetchNormaCalls(PROPERTY)).toEqual({ state: "error" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const logged = JSON.stringify(vi.mocked(console.error).mock.calls);
+    expect(logged).not.toContain("token-secret");
+    expect(logged).toContain("token_not_header_safe");
+  });
+
+  it("logs only the error name when fetch itself throws", async () => {
+    fetchMock.mockRejectedValue(new TypeError('Headers.append: "Bearer test-token" is invalid'));
+    expect(await fetchNormaCalls(PROPERTY)).toEqual({ state: "error" });
+    expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain("test-token");
+  });
+
+  it("refuses to send the token over plain http, except to this machine", async () => {
+    vi.stubEnv("SWITCHBOARD_NORMA_CALLS_URL", "http://switchboard.test/api/norma/lead-calls");
+    expect(await fetchNormaCalls(PROPERTY)).toEqual({ state: "error" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.stubEnv("SWITCHBOARD_NORMA_CALLS_URL", "http://localhost:3000/api/norma/lead-calls");
+    answer({ calls: [], next: null });
+    expect(await fetchNormaCalls(PROPERTY)).toEqual({ state: "ok", calls: [], next: null });
   });
 
   it("reports an error when the configured URL is unusable", async () => {
